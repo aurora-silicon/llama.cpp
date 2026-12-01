@@ -4013,7 +4013,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const size_t len_ = dt == 2 ? name ## _mul_bf16_len : dt ? name ## _mul_f16_len : name ## _mul_f32_len; \
         const unsigned char * data_ = dt == 2 ? name ## _mul_bf16_data : dt ? name ## _mul_f16_data : name ## _mul_f32_data; \
         const std::string dts_ = dt == 2 ? "bf16" : dt ? "f16" : "f32"; \
-        for (int mode = 0; mode < 3; ++mode) \
+        for (int mode = 0; mode < (dt == 0 ? 3 : 2); ++mode) \
             for (int nr = 0; nr < 2; ++nr) \
                 ggml_vk_create_pipeline(device, device->pipeline_unary_mul[(idx)][dt][nr][mode], \
                     (std::string(mode == 2 ? "add_" : "") + #name "_mul" + std::string(mode == 1 ? "_b" : "") + "_" + dts_ + (nr ? "_norepeat" : "")).c_str(), \
@@ -15412,7 +15412,7 @@ static bool ggml_vk_can_fuse_unary_mul(const struct ggml_cgraph * cgraph, int un
         return false;
     }
     const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
-    if (other == nullptr || other->type != unary->type) {
+    if (other == nullptr || other == unary || other->type != unary->type) {
         return false;
     }
     if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0])) {
@@ -15457,8 +15457,12 @@ static bool ggml_vk_can_fuse_add_unary_mul(ggml_backend_vk_context * ctx, const 
     const ggml_tensor * src0 = a_full ? a : b;
     const ggml_tensor * bias = a_full ? b : a;
     const ggml_tensor * src1 = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
-    if (!ggml_vk_is_float_type(src0->type) || bias->type != src0->type ||
-        src1->type != src0->type || mul->type != src0->type || add->type != src0->type || unary->type != src0->type) {
+    if (src1 == unary || src1 == add) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
+        src1->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        add->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32) {
         return false;
     }
     if (!ggml_are_same_shape(src0, mul) || !ggml_are_same_shape(unary, mul) || !ggml_can_repeat(src1, src0)) {
