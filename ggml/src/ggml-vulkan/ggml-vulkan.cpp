@@ -4323,6 +4323,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
             }
+            if (S_V == 128u && !gdn_packed_rows &&
+                device->uma && device->subgroup_size_control &&
+                device->subgroup_min_size == 32u && device->subgroup_max_size == 32u &&
+                gdn_subgroup_size == 32u && device->subgroup_arithmetic && device->subgroup_clustered) {
+                const uint32_t packed_lanes = 8u;
+                const std::array<uint32_t, 3> packed_wg_denoms = {1u, 1u, gdn_subgroup_size / packed_lanes};
+                for (uint32_t kda = 0; kda < 2; kda++) {
+                    for (uint32_t rep = 0; rep < 2; rep++) {
+                        const std::string name = std::string(gdn_names[si][kda]) + "_packed" + (rep ? "_rep" : "");
+                        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_packed[kda][rep],
+                            name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                            packed_wg_denoms, {S_V, kda, gdn_subgroup_size, packed_lanes, 1u, rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                    }
+                }
+            }
         }
 
         // Chunked GDN prefill uses workgroup matrices on CM2 and subgroup matrices on CM1.
@@ -10763,6 +10778,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 case 64:  si = 2; break;
                 case 128: si = 3; break;
                 default: return nullptr;
+            }
+            if (si == 3 && ctx->device->pipeline_gated_delta_net_packed[kda][rep] &&
+                (dst->src[2]->ne[2] >= 8 || kda != 0)) {
+                return ctx->device->pipeline_gated_delta_net_packed[kda][rep];
             }
             return ctx->device->pipeline_gated_delta_net[si][kda][rep];
         }
