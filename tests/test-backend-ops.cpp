@@ -5676,9 +5676,11 @@ struct test_ssm_conv_concat_fusion : public test_case {
     const int64_t   n_s;
     const bool      use_silu;
     const bool      has_state_cpy;
+    const std::string mark_output;
 
     ggml_tensor * conv_out_node  = nullptr;
     ggml_tensor * state_out_node = nullptr;
+    ggml_tensor * marked_node    = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5688,23 +5690,31 @@ struct test_ssm_conv_concat_fusion : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR7(type, d_conv, d_inner, n_t, n_s, use_silu, has_state_cpy);
+        std::string s = VARS_TO_STR7(type, d_conv, d_inner, n_t, n_s, use_silu, has_state_cpy);
+        if (!mark_output.empty()) {
+            s += "," + VAR_TO_STR(mark_output);
+        }
+        return s;
     }
 
     test_ssm_conv_concat_fusion(ggml_type type, int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t n_s,
-                                bool use_silu, bool has_state_cpy)
+                                bool use_silu, bool has_state_cpy, std::string mark_output = "")
         : type(type), d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s),
-          use_silu(use_silu), has_state_cpy(has_state_cpy) {}
+          use_silu(use_silu), has_state_cpy(has_state_cpy), mark_output(std::move(mark_output)) {}
 
     double max_nmse_err(ggml_backend_t backend) override {
         return is_htp_backend(backend) ? 1e-4 : test_case::max_nmse_err(backend);
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> nodes = { conv_out_node };
         if (has_state_cpy && state_out_node) {
-            return { conv_out_node, state_out_node };
+            nodes.push_back(state_out_node);
         }
-        return { conv_out_node };
+        if (marked_node) {
+            nodes.push_back(marked_node);
+        }
+        return nodes;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -5725,6 +5735,10 @@ struct test_ssm_conv_concat_fusion : public test_case {
 
         ggml_tensor * conv_x = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
         ggml_set_name(conv_x, "conv_x");
+        if (mark_output == "concat") {
+            ggml_set_output(conv_x);
+            marked_node = conv_x;
+        }
 
         if (has_state_cpy) {
             const int64_t mem_size = n_s + 2;
@@ -5751,6 +5765,10 @@ struct test_ssm_conv_concat_fusion : public test_case {
 
         ggml_tensor * out = ggml_ssm_conv(ctx, conv_x, weight);
         ggml_set_name(out, "conv_raw");
+        if (mark_output == "conv") {
+            ggml_set_output(out);
+            marked_node = out;
+        }
 
         if (use_silu) {
             out = ggml_silu(ctx, out);
@@ -13727,6 +13745,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4, 256, 1, 1, true, true, "concat"));
+    test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4, 256, 1, 1, true, true, "conv"));
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
