@@ -4322,6 +4322,78 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_UNARY(SILU) + GGML_OP_MUL
+struct test_rms_norm_mul_silu_mul : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const int weight_broadcast;
+    const bool swap_mul;
+    const std::string gate_mode; // "external", "from_mul", "from_rms"
+    const ggml_type type_w;
+    const ggml_type type_gate;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_SILU_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, ne, eps, weight_broadcast, swap_mul, gate_mode, type_w, type_gate);
+    }
+
+    test_rms_norm_mul_silu_mul(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 4, 2, 1},
+            float eps = 1e-6f, int weight_broadcast = 1, bool swap_mul = false,
+            std::string gate_mode = "external",
+            ggml_type type_w = GGML_TYPE_F32,
+            ggml_type type_gate = GGML_TYPE_COUNT)
+        : type(type), ne(ne), eps(eps), weight_broadcast(weight_broadcast), swap_mul(swap_mul),
+          gate_mode(std::move(gate_mode)), type_w(type_w),
+          type_gate(type_gate == GGML_TYPE_COUNT ? type : type_gate) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * w = weight_broadcast > 0
+            ? ggml_new_tensor_2d(ctx, type_w, ne[0], weight_broadcast)
+            : ggml_new_tensor(ctx, type_w, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_set_name(w, "w");
+
+        ggml_tensor * norm = ggml_rms_norm(ctx, a, eps);
+        ggml_set_name(norm, "norm");
+        ggml_tensor * mul1 = swap_mul ? ggml_mul(ctx, w, norm) : ggml_mul(ctx, norm, w);
+        ggml_set_name(mul1, "mul1");
+
+        ggml_tensor * gate = nullptr;
+        if (gate_mode == "external") {
+            gate = ggml_new_tensor(ctx, type_gate, 4, ne.data());
+            ggml_set_name(gate, "gate");
+        } else if (gate_mode == "from_mul") {
+            gate = mul1;
+        } else if (gate_mode == "from_rms") {
+            gate = norm;
+        } else {
+            GGML_ABORT("unknown gate_mode %s", gate_mode.c_str());
+        }
+
+        ggml_tensor * silu = ggml_silu(ctx, gate);
+        ggml_set_name(silu, "silu");
+        ggml_tensor * out = swap_mul ? ggml_mul(ctx, silu, mul1) : ggml_mul(ctx, mul1, silu);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_BF16 || type_gate == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -13353,6 +13425,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "external", GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 0, true,  "external", GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_BF16, { 128, 4, 2, 1 }, 1e-6f, 1, false, "external", GGML_TYPE_F32,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_BF16, { 128, 4, 2, 1 }, 1e-6f, 1, false, "external", GGML_TYPE_F32,  GGML_TYPE_F32));
+    // must not fuse: bf16 weight (shader expects f32 weight) or internal-tensor gate
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_BF16, { 128, 4, 2, 1 }, 1e-6f, 1, false, "external", GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_mul", GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_rms", GGML_TYPE_F32,  GGML_TYPE_F32));
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));

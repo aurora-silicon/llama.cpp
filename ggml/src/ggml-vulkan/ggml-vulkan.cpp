@@ -15938,17 +15938,25 @@ static bool ggml_vk_can_fuse_rms_norm_mul_silu_mul(ggml_backend_vk_context * ctx
     const ggml_tensor * src0   = rms->src[0];
     const ggml_tensor * weight = (mul1->src[0] == rms) ? mul1->src[1] : mul1->src[0];
     const ggml_tensor * gate   = silu->src[0];
+    if (weight == rms || gate == rms || gate == mul1) {
+        return false;
+    }
     if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16) {
         return false;
     }
-    if (rms->type != src0->type || weight->type != src0->type || mul1->type != src0->type ||
-        silu->type != src0->type || mul2->type != src0->type) {
+    if (weight->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (rms->type != src0->type || mul1->type != src0->type || mul2->type != src0->type) {
         return false;
     }
     if (gate->type != GGML_TYPE_F32 && gate->type != GGML_TYPE_BF16) {
         return false;
     }
     if (src0->type == GGML_TYPE_F32 && gate->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (silu->type != gate->type) {
         return false;
     }
     if (!ggml_are_same_shape(src0, mul1) || !ggml_are_same_shape(src0, gate) || !ggml_are_same_shape(src0, mul2)) {
@@ -16907,7 +16915,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         used_node_set.find(mul1) == used_node_set.end() &&
                         ((mul1->src[0] && mul1->src[0]->op == GGML_OP_RMS_NORM) ||
                          (mul1->src[1] && mul1->src[1]->op == GGML_OP_RMS_NORM))) {
-                        continue;
+                        ggml_tensor * rms = (mul1->src[0] && mul1->src[0]->op == GGML_OP_RMS_NORM) ? mul1->src[0] : mul1->src[1];
+                        if (graph->nodes[j]->src[0] != mul1 && graph->nodes[j]->src[0] != rms) {
+                            continue;
+                        }
                     }
                 }
             }
@@ -16950,11 +16961,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                               (mul2->src[0] == silu && mul2->src[1] == graph->nodes[j]))) {
                             continue;
                         }
+                        ggml_tensor * rms = graph->nodes[j - 1];
                         ggml_tensor * gate = silu->src[0];
+                        if (gate == rms || gate == graph->nodes[j]) {
+                            continue;
+                        }
                         if (gate->op != GGML_OP_NONE && used_node_set.find(gate) == used_node_set.end()) {
                             continue;
                         }
-                        ggml_tensor * rms = graph->nodes[j - 1];
                         ggml_tensor * w = (graph->nodes[j]->src[0] == rms) ? graph->nodes[j]->src[1] : graph->nodes[j]->src[0];
                         params->add_alloc_dep(params->user_data, rms->src[0], mul2);
                         if (w) {
