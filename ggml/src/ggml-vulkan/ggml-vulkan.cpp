@@ -2016,6 +2016,17 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+// Mat-vec workgroup size by reported ability: an integrated GPU with a fixed 32-wide subgroup
+// (subgroup size control with min == max == 32) and at most 32 KiB of shared memory per
+// workgroup prefers the large mat-vec workgroup for every shape. This only changes the
+// mat-vec workgroup choice; AMD and Intel (64 KiB shared memory) and GPUs with other
+// subgroup sizes do not match.
+static bool ggml_vk_dmmv_prefers_large_wg(const vk_device &device) {
+    return device->uma && device->subgroup_size_control &&
+           device->subgroup_min_size == 32 && device->subgroup_max_size == 32 &&
+           device->properties.limits.maxComputeSharedMemorySize <= 32768;
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -6474,6 +6485,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
+    if (ggml_vk_dmmv_prefers_large_wg(ctx->device)) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
+
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
@@ -6561,6 +6576,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
+    }
+
+    if (ggml_vk_dmmv_prefers_large_wg(ctx->device)) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
     if (b_type == GGML_TYPE_Q8_1) {
