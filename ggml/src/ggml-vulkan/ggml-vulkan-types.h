@@ -588,6 +588,7 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> concat_state_cpy_pattern     { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
+static constexpr std::initializer_list<ggml_op> gdn_view_view_cpy_pattern    { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
 static constexpr std::initializer_list<ggml_op> add_unary_mul_pattern        { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
