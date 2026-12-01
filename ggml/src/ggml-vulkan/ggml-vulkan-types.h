@@ -678,6 +678,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
+    RMS_NORM_MUL_SILU_MUL,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -937,8 +938,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    // [src/dst 0=fp32,1=bf16][residual/gate 0=fp32,1=bf16][post_op 0=add,1=add_mul,2=mul_silu_mul]
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][3];
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
