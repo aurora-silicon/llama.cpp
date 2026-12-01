@@ -9624,8 +9624,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
-        if (total_wgs_no_split < shader_core_count * 2) {
-            split_k = shader_core_count * 2 / total_wgs_no_split;
+        // Skip split_k on short KV when unsplit workgroups already cover half the
+        // shader cores; the split_k reduce dispatch and barrier cost more than the
+        // occupancy gain. For long KV (>= 1024), target 4x shader_core_count WGs
+        // to saturate wide GPUs across the KV dimension.
+        if (KV <= 4 * Bc && total_wgs_no_split * 2 >= shader_core_count) {
+            split_k = 1;
+        } else {
+            const uint32_t target_wgs = KV >= 1024 ? shader_core_count * 4 : shader_core_count * 2;
+            if (total_wgs_no_split < target_wgs) {
+                split_k = target_wgs / total_wgs_no_split;
+            }
         }
     }
 
