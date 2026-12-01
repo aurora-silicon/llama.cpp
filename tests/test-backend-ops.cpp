@@ -4711,7 +4711,7 @@ struct test_add_unary_mul : public test_case {
         std::array<int64_t, 4> ne_v = { ne[0], 1, 1, 1 };
         if (layout == "bcast") {
             // one ne0 row each, broadcast over the outer dims, which is the alpha-gate form
-        } else if (layout == "same_shape") {
+        } else if (layout == "same_shape" || layout == "f16_overflow") {
             // no broadcast at all; fuses only while the activation is a single row
             ne_v = ne;
         } else if (layout == "rep_ne0") {
@@ -4734,7 +4734,16 @@ struct test_add_unary_mul : public test_case {
         ggml_set_name(u, "unary");
 
         // a broadcasting operand can only be the second one, so swap needs same-shape operands
-        ggml_tensor * out = swap ? ggml_mul(ctx, scale, u) : ggml_mul(ctx, u, scale);
+        ggml_tensor * out = nullptr;
+        if (tail == "self_mul") {
+            // MUL(unary, unary): eliminated unary tensor cannot be bound as src1
+            out = ggml_mul(ctx, u, u);
+        } else if (tail == "mul_add") {
+            // MUL(unary, add): eliminated add tensor cannot be bound as src1
+            out = ggml_mul(ctx, u, s);
+        } else {
+            out = swap ? ggml_mul(ctx, scale, u) : ggml_mul(ctx, u, scale);
+        }
 
         if (tail == "reuse") {
             // a second read of the add result must block the fusion
@@ -4744,12 +4753,28 @@ struct test_add_unary_mul : public test_case {
             // fusion still applies; catches a dispatcher that skips one node too many
             ggml_set_name(out, "mul");
             out = ggml_add(ctx, out, scale);
-        } else if (!tail.empty()) {
+        } else if (!tail.empty() && tail != "self_mul" && tail != "mul_add") {
             GGML_ABORT("unknown tail %s", tail.c_str());
         }
         ggml_set_name(out, "out");
 
         return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (layout == "f16_overflow") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0 || strcmp(t->name, "bias") == 0) {
+                    init_tensor_uniform(t, 40000.0f, 40000.0f);
+                } else if (strcmp(t->name, "scale") == 0) {
+                    init_tensor_uniform(t, 1.0f / 1024.0f, 1.0f / 1024.0f);
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        test_case::initialize_tensors(ctx);
     }
 };
 
@@ -12126,8 +12151,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "same_shape"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "rep_ne0"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "bcast", "reuse"));
+        test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "bcast", "self_mul"));
+        test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F32, { 32, 7, 1, 1 }, false, "bcast", "mul_add"));
         test_cases.emplace_back(new test_add_unary_mul(op, GGML_TYPE_F16, { 32, 7, 1, 1 }));
     }
+    test_cases.emplace_back(new test_add_unary_mul(GGML_UNARY_OP_SILU, GGML_TYPE_F16, { 32, 7, 1, 1 }, false, "f16_overflow"));
     // a unary op with no fused kernel must fall back to the three-op chain
     test_cases.emplace_back(new test_add_unary_mul(GGML_UNARY_OP_GELU, GGML_TYPE_F32, { 32, 7, 1, 1 }));
 

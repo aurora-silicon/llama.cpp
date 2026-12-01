@@ -11,6 +11,8 @@
 #if defined(UNARY_MUL_FUSION)
 // OP on src1
 layout(constant_id = 1) const bool op_on_b = false;
+layout(constant_id = 2) const bool pre_add = false;
+layout (binding = 3) readonly buffer C {A_TYPE data_c[];};
 #endif
 
 #if defined(UNARY_MUL_FUSION)
@@ -183,7 +185,12 @@ void main() {
         uint i00, i01, i02, i03;
         get_indices(idx, i00, i01, i02, i03);
 
-        if (op_on_b) {
+        if (pre_add) {
+            const uint c_idx = p.param1 != 0.0f ? i00 : src0_idx(i00, i01, i02, i03);
+            const float va = A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) + A_TO_FLOAT(data_c[c_idx]);
+            data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
+                FLOAT_TO_D(OP(va) * B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+        } else if (op_on_b) {
             data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
                 FLOAT_TO_D(OP(B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)])) * A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]));
         } else {
