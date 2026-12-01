@@ -588,6 +588,7 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> gdn_view_view_cpy_pattern    { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
+static constexpr std::initializer_list<ggml_op> add_unary_mul_pattern        { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -678,6 +679,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
+    RMS_NORM_MUL_SILU_MUL,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -937,8 +939,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    // [src/dst 0=fp32,1=bf16][residual/gate 0=fp32,1=bf16][post_op 0=add,1=add_mul,2=mul_silu_mul]
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][3];
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -953,8 +955,8 @@ struct vk_device_struct {
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
 
-    // fused UNARY+MUL pipelines: [op][0=fp32,1=fp16,2=bf16][norepeat][op_on_b]
-    vk_pipeline pipeline_unary_mul[4][3][2][2];
+    // fused UNARY+MUL pipelines: [op][0=fp32,1=fp16,2=bf16][norepeat][mode: 0=op_a,1=op_b,2=pre_add_op_a]
+    vk_pipeline pipeline_unary_mul[4][3][2][3];
 
     vk_pipeline pipeline_add1_f16_f16;
     vk_pipeline pipeline_add1_f16_f32;
