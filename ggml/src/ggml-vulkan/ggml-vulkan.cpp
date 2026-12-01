@@ -12829,7 +12829,8 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
         GGML_ASSERT(src0->type == src1->type);
     }
 
-    const uint32_t mode = split ? 2 : (swapped ? 1 : 0);
+    const bool contig = ggml_is_contiguous(src0) && (!split || ggml_is_contiguous(src1)) && ggml_is_contiguous(dst);
+    const uint32_t mode = (split ? 2u : (swapped ? 1u : 0u)) | (contig ? 4u : 0u);
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = split ? ggml_type_size(src1->type) : src0_type_size;
     const uint32_t dst_type_size  = ggml_type_size(dst->type);
