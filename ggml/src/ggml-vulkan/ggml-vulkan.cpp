@@ -3780,8 +3780,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[0][1][i], "rms_norm_mul_f32" + suffix, RMS_SHADER(rms_norm_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[1][0][i], "rms_norm_bf16" + suffix, RMS_SHADER(rms_norm_bf16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[1][1][i], "rms_norm_mul_bf16" + suffix, RMS_SHADER(rms_norm_bf16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
-        for (uint32_t pm : {0u, 1u, 2u}) {
-            const std::string name = pm == 2u ? "rms_norm_mul_silu_mul" : (pm ? "rms_norm_mul_add_mul" : "rms_norm_mul_add");
+        for (uint32_t pm : {0u, 1u, 2u, 3u}) {
+            const std::string name = pm == 3u ? "rms_norm_mul_mul" :
+                (pm == 2u ? "rms_norm_mul_silu_mul" : (pm ? "rms_norm_mul_add_mul" : "rms_norm_mul_add"));
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[0][0][pm][i], name + "_f32" + suffix, RMS_SHADER(rms_norm_mul_add_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
             if (pm != 2u) {
                 ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][0][pm][i], name + "_bf16_f32" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
@@ -3791,6 +3792,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_partials_f32, "rms_norm_mul_add_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_mul_partials_f32, "rms_norm_mul_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 3}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f32, "rms_norm_set_rows_f32_f32", RMS_SHADER(rms_norm_set_rows_f32_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f16, "rms_norm_set_rows_f32_f16", RMS_SHADER(rms_norm_set_rows_f32_f16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_partials_f32, "rms_norm_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
@@ -12684,13 +12686,15 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD ||
         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL ||
-        ctx->fused_rms_norm_mode == RMS_NORM_MUL_SILU_MUL) {
+        ctx->fused_rms_norm_mode == RMS_NORM_MUL_SILU_MUL ||
+        ctx->fused_rms_norm_mode == RMS_NORM_MUL_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
         const bool is_silu_mul = ctx->fused_rms_norm_mode == RMS_NORM_MUL_SILU_MUL;
+        const bool is_mul_mul = ctx->fused_rms_norm_mode == RMS_NORM_MUL_MUL;
         const bool do_post_multiply = ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL;
-        const uint32_t post_op = is_silu_mul ? 2u : (do_post_multiply ? 1u : 0u);
+        const uint32_t post_op = is_mul_mul ? 3u : (is_silu_mul ? 2u : (do_post_multiply ? 1u : 0u));
         GGML_ASSERT(ctx->num_additional_fused_ops == ((do_post_multiply || is_silu_mul) ? 3 : 2));
         ggml_tensor * dst = (do_post_multiply || is_silu_mul) ? cgraph->nodes[node_idx + 3] : add;
         const ggml_tensor * residual = is_silu_mul ? add->src[0] : (add->src[0] == mul ? add->src[1] : add->src[0]);
@@ -12704,8 +12708,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         vk_pipeline pipeline;
         if (ctx->do_add_rms_partials) {
             GGML_ASSERT(src0->type == GGML_TYPE_F32);
-            pipeline = do_post_multiply ?
-                ctx->device->pipeline_rms_norm_mul_add_mul_partials_f32 : ctx->device->pipeline_rms_norm_mul_add_partials_f32;
+            pipeline = post_op == 3u ? ctx->device->pipeline_rms_norm_mul_mul_partials_f32 :
+                (do_post_multiply ? ctx->device->pipeline_rms_norm_mul_add_mul_partials_f32 : ctx->device->pipeline_rms_norm_mul_add_partials_f32);
         } else {
             const bool src0_bf16 = src0->type == GGML_TYPE_BF16;
             const bool residual_bf16 = residual->type == GGML_TYPE_BF16;
@@ -15557,7 +15561,8 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
                 mul->type != GGML_TYPE_BF16) {
                 return false;
             }
-            if (ops.size() >= 3 && ops.begin()[2] != GGML_OP_ADD) {
+            if (ops.size() >= 3 && ops.begin()[2] != GGML_OP_ADD &&
+                !(ops.size() == 3 && ops.begin()[2] == GGML_OP_MUL)) {
                 return false;
             }
         } else {
@@ -15573,7 +15578,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
             return false;
         }
 
-        if (ops.size() >= 3 && ops.begin()[2] == GGML_OP_ADD) {
+        if (ops.size() >= 3 && (ops.begin()[2] == GGML_OP_ADD || (ops.size() == 3 && ops.begin()[2] == GGML_OP_MUL))) {
             const ggml_tensor *add = cgraph->nodes[node_idx + 2];
             const ggml_tensor *residual = add->src[0] == mul ? add->src[1] : add->src[0];
             if (add->src[0] != mul && add->src[1] != mul) {
@@ -16651,6 +16656,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD;
                 fusion_string = "RMS_NORM_MUL_ADD";
                 std::fill_n(op_srcs_fused_elementwise, 3, true);
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_mul_pattern)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_rms_norm_mode = RMS_NORM_MUL_MUL;
+                fusion_string = "RMS_NORM_MUL_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 3, true);
             } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_view_set_rows_pattern, { i + 2 }) &&
                        ggml_check_edges(cgraph, i, rms_norm_view_set_rows_edges) &&
                        ggml_vk_can_fuse_rms_norm_set_rows(ctx, cgraph, i)) {
@@ -17105,6 +17115,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_mul_add_pattern)) {
             continue;
         }
+        if (keep_pattern(rms_norm_mul_mul_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
             continue;
         }
@@ -17229,6 +17242,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(add_unary_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
+                match_pattern(rms_norm_mul_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
