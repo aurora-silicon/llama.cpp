@@ -6367,6 +6367,153 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 };
 
+// optional SIGMOID(beta) + GGML_OP_GATED_DELTA_NET + optional state CPY (with optional marked outputs)
+struct test_gated_delta_net_sigmoid_cpy_fusion : public test_case {
+    const ggml_type   type;
+    const int64_t     head_count;
+    const int64_t     head_size;
+    const int64_t     n_seq_tokens;
+    const int64_t     n_seqs;
+    const bool        use_sigmoid;
+    const bool        has_state_cpy;
+    const bool        kda;
+    const std::string mark_output;
+
+    ggml_tensor * attn_out_node = nullptr;
+    ggml_tensor * cpy_node      = nullptr;
+    ggml_tensor * marked_node   = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_SIGMOID_CPY";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR8(type, head_count, head_size, n_seq_tokens, n_seqs, use_sigmoid, has_state_cpy, kda);
+        if (!mark_output.empty()) {
+            s += "," + VAR_TO_STR(mark_output);
+        }
+        return s;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_htp_backend(backend) ? 1e-4 : test_case::max_nmse_err(backend);
+    }
+
+    test_gated_delta_net_sigmoid_cpy_fusion(ggml_type type,
+            int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs,
+            bool use_sigmoid, bool has_state_cpy, bool kda = false, std::string mark_output = "")
+        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+          use_sigmoid(use_sigmoid), has_state_cpy(has_state_cpy), kda(kda), mark_output(std::move(mark_output)) {}
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> nodes = { attn_out_node };
+        if (has_state_cpy && cpy_node) {
+            nodes.push_back(cpy_node);
+        }
+        if (marked_node) {
+            nodes.push_back(marked_node);
+        }
+        return nodes;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S_v = head_size;
+        const int64_t H_v = head_count;
+        const int64_t H_k = head_count;
+        const int64_t D   = S_v * S_v * H_v;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type, head_size, H_v, n_seq_tokens, n_seqs);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        const int64_t g_ne0 = kda ? head_size : 1;
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, H_v, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, H_v, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  use_sigmoid ? "beta_raw" : "beta");
+        ggml_set_name(state, "state");
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        if (use_sigmoid) {
+            beta = ggml_sigmoid(ctx, beta);
+            ggml_set_name(beta, "beta_sig");
+            if (mark_output == "sigmoid") {
+                ggml_set_output(beta);
+                marked_node = beta;
+            }
+        }
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_set_name(gdn_out, "gdn_out");
+        if (mark_output == "gdn") {
+            ggml_set_output(gdn_out);
+            marked_node = gdn_out;
+        }
+
+        if (has_state_cpy) {
+            const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
+            ggml_tensor * new_state = ggml_view_2d(ctx, gdn_out,
+                    D, n_seqs,
+                    ggml_row_size(gdn_out->type, D),
+                    ggml_row_size(gdn_out->type, attn_score_elems));
+            ggml_set_name(new_state, "new_state");
+            if (mark_output == "new_state") {
+                ggml_set_output(new_state);
+                marked_node = new_state;
+            }
+
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+            ggml_set_name(cache, "cache");
+            ggml_tensor * dst = ggml_view_2d(ctx, cache,
+                    D, n_seqs,
+                    ggml_row_size(cache->type, D), 0);
+
+            cpy_node = ggml_cpy(ctx, new_state, dst);
+            ggml_set_name(cpy_node, "gdn_cache_cpy");
+            ggml_build_forward_expand(gf, cpy_node);
+        }
+
+        ggml_tensor * attn = ggml_view_4d(ctx, gdn_out,
+                S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens), 0);
+        ggml_set_name(attn, "attn");
+
+        attn_out_node = ggml_dup(ctx, attn);
+        ggml_set_name(attn_out_node, "attn_out");
+        return attn_out_node;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "beta_raw") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else if (strcmp(t->name, "cache") == 0) {
+                init_tensor_uniform(t, 0.0f, 0.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -15602,6 +15749,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // gdn beta sigmoid + state cpy fusion (and marked intermediate outputs)
+    for (bool use_sigmoid : {false, true}) {
+        for (bool has_state_cpy : {false, true}) {
+            if (!use_sigmoid && !has_state_cpy) {
+                continue;
+            }
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  32, 1, 1, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 4, 1, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 8, 128, 1, 2, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 1, 1, use_sigmoid, has_state_cpy, true));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 64, 1, 1, true,  false, false, "sigmoid"));
+    test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 64, 1, 1, true,  true,  false, "sigmoid"));
+    test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 64, 1, 1, true,  true,  false, "gdn"));
+    test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 64, 1, 1, false, true,  false, "gdn"));
+    test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 64, 1, 1, true,  true,  false, "new_state"));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

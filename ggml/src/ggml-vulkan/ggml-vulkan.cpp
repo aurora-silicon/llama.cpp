@@ -16015,6 +16015,14 @@ static bool ggml_vk_can_fuse_gdn_core(ggml_backend_vk_context * ctx, const struc
             }
         }
     }
+    // Reject fusion if any elided or partially-written intermediate tensor is marked as a graph output
+    if (with_sigmoid && (sig->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (with_cpy && ((gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                     (new_state->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+        return false;
+    }
     // Verify no unexpected external consumers
     for (int k = start_idx + 1; k < cgraph->n_nodes; ++k) {
         if (k >= start_idx && k <= end_idx) {
@@ -16026,6 +16034,11 @@ static bool ggml_vk_can_fuse_gdn_core(ggml_backend_vk_context * ctx, const struc
         }
         if (with_cpy && (n->view_src == new_state || n->view_src == state_dst || n->view_src == cpy)) {
             return false;
+        }
+        if (with_cpy && n->view_src == gdn) {
+            if (n->op != GGML_OP_VIEW || n->view_offs + ggml_nbytes(n) > s_off_bytes) {
+                return false;
+            }
         }
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (sig && n->src[s] == sig) {
