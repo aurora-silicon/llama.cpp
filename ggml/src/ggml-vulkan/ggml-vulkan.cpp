@@ -15728,6 +15728,12 @@ static bool ggml_vk_can_fuse_concat_ssm_conv_silu(const ggml_backend_vk_context 
         ggml_vk_tensors_overlap(state_dst, silu, false)) {
         return false;
     }
+    // Reject fusion if any elided intermediate tensor is marked as a graph output
+    if ((concat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        (view_tail->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        (conv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
     // Verify no unexpected external consumers of internal nodes (only silu may be consumed downstream)
     for (int k = node_idx + 6; k < cgraph->n_nodes; ++k) {
         const ggml_tensor * n = cgraph->nodes[k];
