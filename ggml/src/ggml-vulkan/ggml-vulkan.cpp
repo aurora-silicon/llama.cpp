@@ -3783,8 +3783,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (uint32_t pm : {0u, 1u, 2u}) {
             const std::string name = pm == 2u ? "rms_norm_mul_silu_mul" : (pm ? "rms_norm_mul_add_mul" : "rms_norm_mul_add");
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[0][0][pm][i], name + "_f32" + suffix, RMS_SHADER(rms_norm_mul_add_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
-            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][0][pm][i], name + "_bf16_f32" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
-            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][1][pm][i], name + "_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_bf16), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
+            if (pm != 2u) {
+                ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][0][pm][i], name + "_bf16_f32" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
+                ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][1][pm][i], name + "_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_bf16), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
+            }
         }
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
@@ -12656,6 +12658,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         } else {
             const bool src0_bf16 = src0->type == GGML_TYPE_BF16;
             const bool residual_bf16 = residual->type == GGML_TYPE_BF16;
+            GGML_ASSERT(!is_silu_mul || (!src0_bf16 && !residual_bf16));
             pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_mul_add[src0_bf16][residual_bf16][post_op], src0->ne[0]);
         }
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -15941,22 +15944,11 @@ static bool ggml_vk_can_fuse_rms_norm_mul_silu_mul(ggml_backend_vk_context * ctx
     if (weight == rms || gate == rms || gate == mul1) {
         return false;
     }
-    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16) {
-        return false;
-    }
-    if (weight->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (rms->type != src0->type || mul1->type != src0->type || mul2->type != src0->type) {
-        return false;
-    }
-    if (gate->type != GGML_TYPE_F32 && gate->type != GGML_TYPE_BF16) {
-        return false;
-    }
-    if (src0->type == GGML_TYPE_F32 && gate->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (silu->type != gate->type) {
+    // Restrict to F32 so eliminated intermediate RMS_NORM and MUL stores do not skip BF16 rounding/overflow.
+    if (src0->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+        rms->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32 ||
+        gate->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+        mul2->type != GGML_TYPE_F32) {
         return false;
     }
     if (!ggml_are_same_shape(src0, mul1) || !ggml_are_same_shape(src0, gate) || !ggml_are_same_shape(src0, mul2)) {
@@ -16907,7 +16899,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (graph->nodes[j]->op == GGML_OP_UNARY &&
                 ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SILU &&
                 j + 1 < graph->n_nodes && !used[j + 1] &&
-                graph->nodes[j + 1]->op == GGML_OP_MUL) {
+                graph->nodes[j + 1]->op == GGML_OP_MUL &&
+                graph->nodes[j + 1]->type == GGML_TYPE_F32) {
                 ggml_tensor * mul2 = graph->nodes[j + 1];
                 if (mul2->src[0] == graph->nodes[j] || mul2->src[1] == graph->nodes[j]) {
                     ggml_tensor * mul1 = (mul2->src[0] == graph->nodes[j]) ? mul2->src[1] : mul2->src[0];
@@ -16954,7 +16947,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         ggml_tensor * silu = graph->nodes[k];
                         ggml_tensor * mul2 = graph->nodes[k + 1];
                         if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
-                            mul2->op != GGML_OP_MUL) {
+                            mul2->op != GGML_OP_MUL || mul2->type != GGML_TYPE_F32) {
                             continue;
                         }
                         if (!((mul2->src[0] == graph->nodes[j] && mul2->src[1] == silu) ||
