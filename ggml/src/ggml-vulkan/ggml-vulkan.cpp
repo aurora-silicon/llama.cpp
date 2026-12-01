@@ -4319,7 +4319,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                        name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
             }
@@ -11951,11 +11951,15 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool fuse_beta_sigmoid) {
+    const int gdn_idx = fuse_beta_sigmoid ? node_idx + 1 : node_idx;
+    ggml_tensor * dst = cgraph->nodes[gdn_idx];
+    const int cpy_off = fuse_beta_sigmoid ? 4 : 3;
+    const bool fuse_state_cpy = ctx->num_additional_fused_ops == cpy_off && cgraph->nodes[node_idx + cpy_off]->op == GGML_OP_CPY;
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_k     = dst->src[1];
     const ggml_tensor * src_v     = dst->src[2];
-    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_beta  = fuse_beta_sigmoid ? cgraph->nodes[node_idx]->src[0] : dst->src[4];
 
     GGML_ASSERT(dst->buffer != nullptr);
 
@@ -11978,7 +11982,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     // RDNA3: the scan is faster below ~4k tokens
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
-    const bool use_cm = (cm || cm_v32 || cm_v128) &&
+    const bool use_cm = !fuse_state_cpy && !fuse_beta_sigmoid && (cm || cm_v32 || cm_v128) &&
         src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
@@ -12016,6 +12020,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     for (int i = 0; i < 10; i++) {
         // the replay sources 6..9 bind q when the op has no replay
         src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q);
+    }
+    if (fuse_beta_sigmoid) {
+        src_buf[4] = ggml_vk_tensor_subbuffer(ctx, src_beta);
     }
 
     vk_subbuffer mirror_buf{};
@@ -12075,6 +12082,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        (fuse_state_cpy ? 1u : 0u) | (fuse_beta_sigmoid ? 2u : 0u),
     };
 
     const std::array<uint32_t, 3> groups = use_cm ?
@@ -12093,10 +12101,18 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
             pc, groups);
     } else {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
-             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
-            pc, groups);
+        vk_subbuffer state_dst_buf = fuse_state_cpy ? ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + cpy_off]) : dst_buf;
+        if (use_cm) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+                 src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+                pc, groups);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+                 src_buf[6], src_buf[7], src_buf[8], src_buf[9], state_dst_buf},
+                pc, groups);
+        }
     }
     if (use_v128) {
         ctx->prealloc_x_need_sync = true;
@@ -14346,7 +14362,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             break;
         }
         if (ctx->num_additional_fused_ops) {
-            ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+            if (cgraph->nodes[node_idx + 1]->op == GGML_OP_GATED_DELTA_NET) {
+                ggml_vk_gated_delta_net(ctx, compute_ctx, cgraph, node_idx, true);
+            } else {
+                ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+            }
             break;
         }
 
@@ -14561,7 +14581,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_GATED_DELTA_NET:
-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        ggml_vk_gated_delta_net(ctx, compute_ctx, cgraph, node_idx, false);
 
         break;
 
@@ -15909,6 +15929,122 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
     return true;
 }
 
+static bool ggml_vk_can_fuse_gdn_core(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                      int gdn_idx, bool with_sigmoid, bool with_cpy) {
+    const int start_idx = with_sigmoid ? gdn_idx - 1 : gdn_idx;
+    const int end_idx   = with_cpy ? gdn_idx + 3 : gdn_idx;
+    if (start_idx < 0 || end_idx >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[6] != nullptr) {
+        return false;
+    }
+    const uint32_t K = (uint32_t)ggml_get_op_params_i32(gdn, 0);
+    if (K != 1u || gdn->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * src_v = gdn->src[2];
+    const ggml_tensor * src_s = gdn->src[5];
+    const uint32_t S_v      = (uint32_t)src_v->ne[0];
+    const uint32_t H        = (uint32_t)src_v->ne[1];
+    const uint32_t n_tokens = (uint32_t)src_v->ne[2];
+    const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
+    const uint32_t cm_min_tokens = ctx->device->architecture == AMD_RDNA3 ? 4096u : 64u;
+    if (n_tokens >= cm_min_tokens) {
+        return false;
+    }
+    const ggml_tensor * sig = nullptr;
+    if (with_sigmoid) {
+        sig = cgraph->nodes[gdn_idx - 1];
+        if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+        if (gdn->src[4] != sig || sig->type != GGML_TYPE_F32 || sig->src[0]->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (!ggml_are_same_shape(sig->src[0], sig) || !ggml_are_same_stride(sig->src[0], sig) ||
+            get_misalign_bytes(ctx, sig->src[0]) != 0) {
+            return false;
+        }
+        for (int s = 0; s < 6; ++s) {
+            if (s != 4 && gdn->src[s] == sig) {
+                return false;
+            }
+        }
+    }
+    const ggml_tensor * new_state = nullptr;
+    const ggml_tensor * state_dst = nullptr;
+    const ggml_tensor * cpy = nullptr;
+    const size_t s_off_bytes = (size_t)S_v * H * n_tokens * n_seqs * sizeof(float);
+    const int64_t state_elems = (int64_t)S_v * S_v * H * n_seqs;
+    if (with_cpy) {
+        new_state = cgraph->nodes[gdn_idx + 1];
+        state_dst = cgraph->nodes[gdn_idx + 2];
+        cpy       = cgraph->nodes[gdn_idx + 3];
+        if (new_state->op != GGML_OP_VIEW || state_dst->op != GGML_OP_VIEW || cpy->op != GGML_OP_CPY) {
+            return false;
+        }
+        if (new_state->type != GGML_TYPE_F32 || state_dst->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (new_state->view_src != gdn || new_state->view_offs != s_off_bytes ||
+            !ggml_is_contiguous(new_state) || ggml_nelements(new_state) != state_elems) {
+            return false;
+        }
+        if (!ggml_is_contiguous(state_dst) || ggml_nelements(state_dst) != state_elems ||
+            get_misalign_bytes(ctx, state_dst) != 0 || get_misalign_bytes(ctx, cpy) != 0) {
+            return false;
+        }
+        if (cpy->src[0] != new_state || cpy->src[1] != state_dst) {
+            return false;
+        }
+        for (int s = 0; s < 5; ++s) {
+            const ggml_tensor * src_i = (with_sigmoid && s == 4) ? sig->src[0] : gdn->src[s];
+            if (ggml_vk_tensors_overlap(src_i, state_dst, false) ||
+                ggml_vk_tensors_overlap(src_i, gdn, false)) {
+                return false;
+            }
+        }
+        if (ggml_vk_tensors_overlap(src_s, gdn, false)) {
+            return false;
+        }
+        if (ggml_vk_tensors_overlap(src_s, state_dst, false)) {
+            if (!ggml_is_contiguous(src_s) || ggml_vk_tensors_overlap(src_s, state_dst, true)) {
+                return false;
+            }
+        }
+    }
+    // Verify no unexpected external consumers
+    for (int k = start_idx + 1; k < cgraph->n_nodes; ++k) {
+        if (k >= start_idx && k <= end_idx) {
+            continue;
+        }
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (sig && (n->view_src == sig)) {
+            return false;
+        }
+        if (with_cpy && (n->view_src == new_state || n->view_src == state_dst || n->view_src == cpy)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (sig && n->src[s] == sig) {
+                return false;
+            }
+            if (with_cpy && (n->src[s] == new_state || n->src[s] == state_dst || n->src[s] == cpy)) {
+                return false;
+            }
+            if (with_cpy && n->src[s] == gdn) {
+                if (n->op != GGML_OP_VIEW || n->view_src != gdn ||
+                    n->view_offs + ggml_nbytes(n) > s_off_bytes) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor * rms = cgraph->nodes[node_idx];
@@ -16376,6 +16512,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 }
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_gdn_core(ctx, cgraph, i + 1, true, true)) {
+                ctx->num_additional_fused_ops = 4;
+                ctx->fused_ops_write_mask = (1u << 1) | (1u << 4);
+                fusion_string = "SIGMOID_GATED_DELTA_NET_CPY";
+                std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if (ggml_vk_can_fuse_gdn_core(ctx, cgraph, i + 1, true, false)) {
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = "SIGMOID_GATED_DELTA_NET";
+                std::fill_n(op_srcs_fused_elementwise, 2, true);
+            } else if (ggml_vk_can_fuse_gdn_core(ctx, cgraph, i, false, true)) {
+                ctx->num_additional_fused_ops = 3;
+                ctx->fused_ops_write_mask = (1u << 0) | (1u << 3);
+                fusion_string = "GATED_DELTA_NET_CPY";
+                std::fill_n(op_srcs_fused_elementwise, 4, true);
             } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 2)) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "SSM_CONV_BIAS_SILU";
@@ -16794,6 +16944,56 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
         // First, grab the next unused node.
         current_set.push_back(first_unused);
+        // SIGMOID + GDN + VIEW + VIEW + CPY (decode only: n_tokens < 64), preserving concurrent MUL_MAT in pass 1
+        if (graph->nodes[first_unused]->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(graph->nodes[first_unused]) == GGML_UNARY_OP_SIGMOID) {
+            int gdn_i = -1;
+            for (int k = first_unused + 1; k < std::min(first_unused + 6, graph->n_nodes); ++k) {
+                if (used[k]) {
+                    continue;
+                }
+                if (graph->nodes[k]->op == GGML_OP_GATED_DELTA_NET &&
+                    graph->nodes[k]->src[4] == graph->nodes[first_unused] &&
+                    graph->nodes[k]->src[2] && graph->nodes[k]->src[2]->ne[2] < 64) {
+                    gdn_i = k;
+                }
+                break;
+            }
+            if (gdn_i != -1 && match_pattern(gdn_view_view_cpy_pattern, gdn_i)) {
+                bool ready = true;
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    ggml_tensor * sc = graph->nodes[gdn_i]->src[s];
+                    if (sc && sc != graph->nodes[first_unused] && sc->op != GGML_OP_NONE &&
+                        used_node_set.find(sc) == used_node_set.end()) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (ready) {
+                    const int idxs[5] = { first_unused, gdn_i, gdn_i + 1, gdn_i + 2, gdn_i + 3 };
+                    std::set<ggml_tensor *> seen;
+                    for (int idx : idxs) {
+                        ggml_tensor * nd = graph->nodes[idx];
+                        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                            ggml_tensor * sc = nd->src[s];
+                            if (sc && seen.insert(sc).second) {
+                                params->add_alloc_dep(params->user_data, sc, graph->nodes[gdn_i + 3]);
+                            }
+                        }
+                        seen.insert(nd);
+                    }
+                    for (int m = 1; m < 5; ++m) {
+                        current_set.push_back(idxs[m]);
+                    }
+                }
+            }
+        } else if (match_pattern(gdn_view_view_cpy_pattern, first_unused) &&
+                   graph->nodes[first_unused]->src[2] && graph->nodes[first_unused]->src[2]->ne[2] < 64) {
+            add_pattern_alloc_deps(gdn_view_view_cpy_pattern, first_unused + 3);
+            for (int m = 1; m < 4; ++m) {
+                current_set.push_back(first_unused + m);
+            }
+        }
 
         // Loop through the next N nodes. Grab any that don't depend on other nodes that
         // haven't already been run. Nodes that have already been run have used[i] set
@@ -16803,12 +17003,34 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
         const int NUM_TO_CHECK = 20;
         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-            if (used[j]) {
+            if (used[j] || std::find(current_set.begin(), current_set.end(), j) != current_set.end()) {
                 continue;
             }
             if (is_empty(graph->nodes[j])) {
                 continue;
             }
+            auto const &is_gdn_beta_sigmoid = [&](int n) -> bool {
+                const ggml_tensor * t = graph->nodes[n];
+                if (t->op != GGML_OP_UNARY || ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID) {
+                    return false;
+                }
+                for (int k = n + 1; k < std::min(n + 6, graph->n_nodes); ++k) {
+                    if (graph->nodes[k]->op == GGML_OP_GATED_DELTA_NET && graph->nodes[k]->src[4] == t &&
+                        graph->nodes[k]->src[2] && graph->nodes[k]->src[2]->ne[2] < 64) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto const &in_gdn_cpy_pattern = [&](int n) -> bool {
+                for (int o = 0; o < 4; ++o) {
+                    if (n - o >= 0 && match_pattern(gdn_view_view_cpy_pattern, n - o) &&
+                        graph->nodes[n - o]->src[2] && graph->nodes[n - o]->src[2]->ne[2] < 64) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             // Protect every interior QSA node (not just the start): the mask branch is
             // independent, so it gets pulled out and breaks keep_pattern otherwise.
             auto const &in_qsa_pattern = [&](int n) -> bool {
@@ -16831,7 +17053,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
-                match_pattern(hc_post_gate_pattern, j)) {
+                match_pattern(hc_post_gate_pattern, j) ||
+                in_gdn_cpy_pattern(j) ||
+                is_gdn_beta_sigmoid(j)) {
                 continue;
             }
             bool ok = true;
@@ -16979,10 +17203,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
         if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-                if (used[j]) {
+                if (used[j] || std::find(current_set.begin(), current_set.end(), j) != current_set.end()) {
                     continue;
                 }
                 if (!is_empty(graph->nodes[j])) {
+                    continue;
+                }
+                bool in_gdn_view = false;
+                for (int o = 1; o <= 2; ++o) {
+                    if (j - o >= 0 && match_pattern(gdn_view_view_cpy_pattern, j - o) &&
+                        graph->nodes[j - o]->src[2] && graph->nodes[j - o]->src[2]->ne[2] < 64) {
+                        in_gdn_view = true;
+                        break;
+                    }
+                }
+                if (in_gdn_view) {
                     continue;
                 }
                 bool ok = true;
