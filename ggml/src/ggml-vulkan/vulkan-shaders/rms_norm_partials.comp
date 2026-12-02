@@ -11,7 +11,8 @@
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
-layout (constant_id = 2) const bool do_post_multiply = false;
+// 0 = add residual, 1 = add residual then scalar multiply, 3 = elementwise multiply
+layout (constant_id = 2) const uint post_op = 0;
 #endif
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
@@ -65,18 +66,26 @@ void main() {
         if (ncols > p.ne10) {
             FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
 #if RMS_NORM_ADD_FUSION
-            value += FLOAT_TYPE(data_c[d_offset + col]);
-            if (do_post_multiply) {
-                value *= FLOAT_TYPE(data_e[0]);
+            if (post_op == 3u) {
+                value *= FLOAT_TYPE(data_c[d_offset + col]);
+            } else {
+                value += FLOAT_TYPE(data_c[d_offset + col]);
+                if (post_op == 1u) {
+                    value *= FLOAT_TYPE(data_e[0]);
+                }
             }
 #endif
             data_d[d_offset + col] = D_TYPE(value);
         } else {
             FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]);
 #if RMS_NORM_ADD_FUSION
-            value += FLOAT_TYPE(data_c[d_offset + col]);
-            if (do_post_multiply) {
-                value *= FLOAT_TYPE(data_e[0]);
+            if (post_op == 3u) {
+                value *= FLOAT_TYPE(data_c[d_offset + col]);
+            } else {
+                value += FLOAT_TYPE(data_c[d_offset + col]);
+                if (post_op == 1u) {
+                    value *= FLOAT_TYPE(data_e[0]);
+                }
             }
 #endif
             data_d[d_offset + col] = D_TYPE(value);
