@@ -11,7 +11,7 @@
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
-// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply
+// 0 = add residual, 1 = add residual then scalar multiply, 3 = elementwise multiply
 layout (constant_id = 2) const uint post_op = 0;
 #endif
 
@@ -66,7 +66,7 @@ void main() {
         if (ncols > p.ne10) {
             FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
 #if RMS_NORM_ADD_FUSION
-            if (post_op == 2u) {
+            if (post_op == 3u) {
                 value *= FLOAT_TYPE(data_c[d_offset + col]);
             } else {
                 value += FLOAT_TYPE(data_c[d_offset + col]);
@@ -79,7 +79,7 @@ void main() {
         } else {
             FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]);
 #if RMS_NORM_ADD_FUSION
-            if (post_op == 2u) {
+            if (post_op == 3u) {
                 value *= FLOAT_TYPE(data_c[d_offset + col]);
             } else {
                 value += FLOAT_TYPE(data_c[d_offset + col]);
