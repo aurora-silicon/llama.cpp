@@ -4355,7 +4355,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     for (uint32_t rep = 0; rep < 2; rep++) {
                         const std::string name = std::string(gdn_names[si][kda]) + "_packed" + (rep ? "_rep" : "");
                         ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_packed[kda][rep],
-                            name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                            name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
                             packed_wg_denoms, {S_V, kda, gdn_subgroup_size, packed_lanes, 1u, rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                     }
                 }

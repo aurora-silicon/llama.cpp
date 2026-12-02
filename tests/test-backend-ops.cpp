@@ -15906,6 +15906,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  32, 1, 1, use_sigmoid, has_state_cpy));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 4, 1, use_sigmoid, has_state_cpy));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 8, 128, 1, 2, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 1, 1, use_sigmoid, has_state_cpy, true));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 16, 1, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 16, 1, use_sigmoid, has_state_cpy, true));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 1, 1, use_sigmoid, has_state_cpy, true));
         }
     }
