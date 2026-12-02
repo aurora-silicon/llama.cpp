@@ -4462,6 +4462,109 @@ struct test_rms_norm_mul_silu_mul : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_MUL
+struct test_rms_norm_mul_mul : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const int weight_broadcast; // >0: {ne[0], weight_broadcast}, <0: {ne[0] / -weight_broadcast, 1}, 0: full ne
+    const bool swap_mul;
+    const bool pre_add;         // precede RMS_NORM with ADD (single-row F32 triggers ADD_RMS_NORM_PARTIALS)
+    const std::string mul2_mode; // "external", "bf16_overflow", "from_mul", "from_rms"
+    const ggml_type type_w;
+    const ggml_type type_w2;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR9(type, ne, eps, weight_broadcast, swap_mul, pre_add, mul2_mode, type_w, type_w2);
+    }
+
+    test_rms_norm_mul_mul(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 4, 2, 1},
+            float eps = 1e-6f, int weight_broadcast = 1, bool swap_mul = false,
+            bool pre_add = false,
+            std::string mul2_mode = "external",
+            ggml_type type_w = GGML_TYPE_F32,
+            ggml_type type_w2 = GGML_TYPE_COUNT)
+        : type(type), ne(ne), eps(eps), weight_broadcast(weight_broadcast), swap_mul(swap_mul),
+          pre_add(pre_add), mul2_mode(std::move(mul2_mode)), type_w(type_w),
+          type_w2(type_w2 == GGML_TYPE_COUNT ? type : type_w2) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+        if (pre_add) {
+            ggml_tensor * a1 = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(a1, "a1");
+            a = ggml_add(ctx, a, a1);
+            ggml_set_name(a, "a_add");
+        }
+
+        ggml_tensor * w = nullptr;
+        if (weight_broadcast > 0) {
+            w = ggml_new_tensor_2d(ctx, type_w, ne[0], weight_broadcast);
+        } else if (weight_broadcast < 0) {
+            w = ggml_new_tensor_2d(ctx, type_w, ne[0] / (-weight_broadcast), 1);
+        } else {
+            w = ggml_new_tensor(ctx, type_w, 4, ne.data());
+        }
+        ggml_set_name(w, "w");
+
+        ggml_tensor * norm = ggml_rms_norm(ctx, a, eps);
+        ggml_set_name(norm, "norm");
+
+        ggml_tensor * mul1 = swap_mul ? ggml_mul(ctx, w, norm) : ggml_mul(ctx, norm, w);
+        ggml_set_name(mul1, "mul1");
+
+        ggml_tensor * second = nullptr;
+        if (mul2_mode == "external" || mul2_mode == "bf16_overflow") {
+            second = ggml_new_tensor(ctx, type_w2, 4, ne.data());
+            ggml_set_name(second, "w2");
+        } else if (mul2_mode == "from_mul") {
+            second = mul1;
+        } else if (mul2_mode == "from_rms") {
+            second = norm;
+        } else {
+            GGML_ABORT("unknown mul2_mode %s", mul2_mode.c_str());
+        }
+
+        ggml_tensor * out = swap_mul ? ggml_mul(ctx, second, mul1) : ggml_mul(ctx, mul1, second);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (mul2_mode == "bf16_overflow") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    init_tensor_uniform(t, 1.0f, 1.0f);
+                } else if (strcmp(t->name, "w") == 0) {
+                    init_tensor_uniform(t, 3.4e38f, 3.4e38f);
+                } else if (strcmp(t->name, "w2") == 0) {
+                    init_tensor_uniform(t, 0.5f, 0.5f);
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        test_case::initialize_tensors(ctx);
+    }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_BF16 || type_w2 == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -13758,6 +13861,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_BF16, { 128, 4, 2, 1 }, 1e-6f, 1, false, "external",      GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_mul",      GGML_TYPE_F32,  GGML_TYPE_F32));
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_rms",      GGML_TYPE_F32,  GGML_TYPE_F32));
+
+    // RMS_NORM + MUL + MUL: fused F32 (normal, broadcast, swapped, partials path)
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  0, true,  false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {  2048, 1, 1, 1 }, 1e-6f,  0, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {  2048, 1, 1, 1 }, 1e-6f, -2, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  { 16384, 1, 1, 1 }, 1e-6f,  0, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    // must not fuse: bf16 activations (intermediate BF16 rounding/overflow), bf16 weight, or internal/repeated operands
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "bf16_overflow", GGML_TYPE_F32,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "bf16_overflow", GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "from_mul",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "from_rms",      GGML_TYPE_F32,  GGML_TYPE_F32));
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));

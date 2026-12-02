@@ -52,7 +52,7 @@ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
-// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply by silu(c)
+// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply by silu(c), 3 = elementwise multiply
 layout (constant_id = 2) const uint post_op = 0;
 #endif
 
@@ -176,6 +176,8 @@ void rms_norm(uint num_iters) {
                         if (post_op == 2u) {
                             const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                         } else {
                             value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             if (post_op == 1u) {
@@ -196,6 +198,8 @@ void rms_norm(uint num_iters) {
                         if (post_op == 2u) {
                             const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                         } else {
                             value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             if (post_op == 1u) {

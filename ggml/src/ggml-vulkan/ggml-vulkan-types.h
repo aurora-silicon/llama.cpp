@@ -591,6 +591,8 @@ static constexpr std::initializer_list<ggml_op> concat_state_cpy_pattern     { G
 static constexpr std::initializer_list<ggml_op> gdn_view_view_cpy_pattern    { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
 static constexpr std::initializer_list<ggml_op> add_unary_mul_pattern        { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
 
+static constexpr std::initializer_list<ggml_op> rms_norm_mul_mul_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL };
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -682,6 +684,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
     RMS_NORM_MUL_SILU_MUL,
+    RMS_NORM_MUL_MUL,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -941,10 +944,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual/gate 0=fp32,1=bf16][post_op 0=add,1=add_mul,2=mul_silu_mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][3];
+    // [src/dst 0=fp32,1=bf16][residual/gate 0=fp32,1=bf16][post_op 0=add,1=add_mul,2=mul_silu_mul,3=mul_mul]
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][4];
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
+    vk_pipeline pipeline_rms_norm_mul_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
     vk_pipeline pipeline_rms_norm_partials_f32;
