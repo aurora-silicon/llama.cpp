@@ -9858,6 +9858,121 @@ struct test_mul_mat_q2k_zero_min_overflow : public test_mul_mat {
     }
 };
 
+// mul_mat with large cancelling F32 activations, non-zero min scales, and dm.y == 0 on Q4_K src0:
+// intermediate grouped smin sums must not overflow before cancellation or before multiplying by dm.y == 0
+struct test_mul_mat_q4k_cancel_min_overflow : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",cancel_min_overflow=1";
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return max_diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t nbytes = ggml_nbytes(t);
+                const size_t blk_size = ggml_type_size(t->type);
+                const size_t nblocks_row = t->ne[0] / ggml_blck_size(t->type);
+                const size_t nrows = ggml_nrows(t);
+                std::vector<uint8_t> dataq(nbytes, 0);
+                // block_q4_K layout: [0..3] dm=(0,0), [4..15] scales[12], [16..143] qs[128]=0.
+                // First half of rows: sc2/sc3/sc6/sc7 = 1; second half: max 6-bit sc2/sc3/sc6/sc7 = 63.
+                for (size_t row = 0; row < nrows; ++row) {
+                    const bool max_scale = row >= nrows / 2;
+                    for (size_t blk = 0; blk < nblocks_row; ++blk) {
+                        uint8_t * b = dataq.data() + (row * nblocks_row + blk) * blk_size;
+                        for (size_t i = 0; i < 4; ++i) {
+                            b[4 + 4 + i] = max_scale ? 0xFF : 0x01;
+                            b[4 + 8 + i] = max_scale ? 0xF0 : 0x10;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(type_a);
+                std::vector<float> data(nels, 0.0f);
+                const float neg_pat[4] = {-0x1.4p127f, -0x1.4p127f, -0x1.4p127f, -0x1.0p127f};
+                const float pos_pat[4] = { 0x1.4p127f,  0x1.4p127f,  0x1.4p127f,  0x1.0p126f};
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = 0; i < 128; ++i) {
+                        data[sb + i] = neg_pat[i & 3];
+                    }
+                    for (size_t i = 128; i < 256; ++i) {
+                        data[sb + i] = pos_pat[i & 3];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// mul_mat with large cancelling F32 activations, non-zero min scales, and dm.y == 0 on Q2_K src0:
+// intermediate dot(s2_*, sc2_*) sums must not overflow before cancellation or before multiplying by dm.y == 0
+struct test_mul_mat_q2k_cancel_min_overflow : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",cancel_min_overflow=1";
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return max_diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t nbytes = ggml_nbytes(t);
+                const size_t blk_size = ggml_type_size(t->type);
+                const size_t nblocks_row = t->ne[0] / ggml_blck_size(t->type);
+                const size_t nrows = ggml_nrows(t);
+                std::vector<uint8_t> dataq(nbytes, 0);
+                // block_q2_K layout: [0..15] scales[16], [16..79] qs[64]=0, [80..83] dm=(0,0).
+                // First half of rows: sc2 = 1; second half: max 4-bit sc2 = 15.
+                for (size_t row = 0; row < nrows; ++row) {
+                    const uint8_t sc_byte = (row >= nrows / 2) ? 0xF0 : 0x10;
+                    for (size_t blk = 0; blk < nblocks_row; ++blk) {
+                        uint8_t * b = dataq.data() + (row * nblocks_row + blk) * blk_size;
+                        std::memset(b, sc_byte, 16);
+                    }
+                }
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(type_a);
+                std::vector<float> data(nels, 0.0f);
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = 0; i < 64; ++i) {
+                        data[sb + i]       = -0x1.4p127f;
+                        data[sb + 64 + i]  =  0x1.2p127f;
+                        data[sb + 128 + i] = -0x1.4p127f;
+                        data[sb + 192 + i] =  0x1.2p127f;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // mul_mat with stored Q6_K q == 32 (decoded 0) and large finite F32 activations (2^124):
 // splitting dot(b, q) and -32 * sum(b) overflows to opposite infinities (+inf - inf = NaN)
 struct test_mul_mat_q6k_zero_q_overflow : public test_mul_mat {
@@ -14422,6 +14537,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_zero_min_overflow(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_q2k_zero_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_q2k_zero_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
+    // large cancelling F32 activations with non-zero min scales and dm.y == 0 must stay finite zero rather than NaN
+    test_cases.emplace_back(new test_mul_mat_q4k_cancel_min_overflow(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q4k_cancel_min_overflow(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q2k_cancel_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q2k_cancel_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
     // stored Q6_K q == 32 (decoded 0) with large finite F32 activations (2^124) must stay finite zero rather than NaN
     test_cases.emplace_back(new test_mul_mat_q6k_zero_q_overflow(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_q6k_zero_q_overflow(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
