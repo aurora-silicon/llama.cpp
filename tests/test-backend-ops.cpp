@@ -4085,17 +4085,25 @@ struct test_norm_scale : public test_case {
     const float eps;
     const bool rms;
     const float scale;
+    const std::string init_mode; // "uniform", "half_row", "bf16_round"
+    const float bias;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, eps, rms, scale);
+        if (init_mode == "uniform" && bias == 0.0f) {
+            return VARS_TO_STR5(type, ne, eps, rms, scale);
+        }
+        return VARS_TO_STR7(type, ne, eps, rms, scale, init_mode, bias);
     }
 
     test_norm_scale(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             float eps = 1e-6f,
             bool rms = false,
-            float scale = 1.5f)
-        : type(type), ne(ne), eps(eps), rms(rms), scale(scale) {}
+            float scale = 1.5f,
+            std::string init_mode = "uniform",
+            float bias = 0.0f)
+        : type(type), ne(ne), eps(eps), rms(rms), scale(scale),
+          init_mode(std::move(init_mode)), bias(bias) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4109,10 +4117,54 @@ struct test_norm_scale : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * n = rms ? ggml_rms_norm(ctx, a, eps) : ggml_norm(ctx, a, eps);
-        ggml_tensor * out = ggml_scale(ctx, n, scale);
+        ggml_tensor * out = bias != 0.0f ? ggml_scale_bias(ctx, n, scale, bias) : ggml_scale(ctx, n, scale);
         ggml_set_name(out, "out");
 
         return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (init_mode == "half_row") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    init_tensor_uniform(t, 0.5f, 0.5f);
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        if (init_mode == "bf16_round") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    const size_t nels = ggml_nelements(t);
+                    std::vector<float> vals(nels);
+                    for (size_t i = 0; i < nels; ++i) {
+                        vals[i] = (i & 1u) ? 2.0f : 1.0f;
+                    }
+                    if (t->type == GGML_TYPE_BF16) {
+                        std::vector<ggml_bf16_t> bf16_vals(nels);
+                        for (size_t i = 0; i < nels; ++i) {
+                            bf16_vals[i] = ggml_fp32_to_bf16(vals[i]);
+                        }
+                        ggml_backend_tensor_set(t, bf16_vals.data(), 0, nels * sizeof(ggml_bf16_t));
+                    } else {
+                        ggml_backend_tensor_set(t, vals.data(), 0, nels * sizeof(float));
+                    }
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        test_case::initialize_tensors(ctx);
+    }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
     }
 };
 
@@ -13574,6 +13626,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // focused RMS_NORM + SCALE edge cases:
+    // - F32 row=0.5, eps=0, factor=2^127: must apply scale after normalization (finite 2^127, no Inf from premultiplying inversesqrt*scale)
+    // - F32 non-zero bias: must not fuse
+    // - BF16 uniform / half_row / intermediate rounding-overflow: must preserve intermediate BF16 store
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  {  128, 4, 2, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  { 5120, 2, 1, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  {  128, 4, 2, 1 }, 1e-6f, true, 1.5f, "uniform", 0.25f));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 1e-6f, true, 1.5f, "uniform"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 0.0f, true, 2.684e38f, "bf16_round"));
 
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));

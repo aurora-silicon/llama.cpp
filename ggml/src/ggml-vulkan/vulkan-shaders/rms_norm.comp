@@ -212,7 +212,9 @@ void rms_norm(uint num_iters) {
                         continue;
                     }
                     const FLOAT_TYPE xi = (num_iters <= 4) ? x_cache[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * xi);
+                    precise FLOAT_TYPE norm = scale * xi;
+                    precise FLOAT_TYPE scaled = norm * FLOAT_TYPE(p.param2);
+                    data_d[d_offset + col] = FLOAT_TO_D(scaled);
                 }
             }
 #endif
