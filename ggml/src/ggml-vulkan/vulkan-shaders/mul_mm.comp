@@ -51,27 +51,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 
 layout (constant_id = 11) const uint ALIGNED = 0;
 
-#ifdef MULMAT_QUANT
 
-uint mm_load_vec_a() {
-    switch (MmTypeA) {
-    case GGML_TYPE_Q1_0:
-    case GGML_TYPE_Q4_0:
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q5_1:
-        return 8u;
-    case GGML_TYPE_Q2_0:
-    case GGML_TYPE_Q5_0:
-    case GGML_TYPE_Q8_0:
-    case GGML_TYPE_Q2_K:
-    case GGML_TYPE_Q4_K:
-    case GGML_TYPE_Q5_K:
-        return 4u;
-    default:
-        return 2u;
-    }
-}
-#endif
 
 #if !defined(TO_FLOAT_TYPE)
 #define TO_FLOAT_TYPE FLOAT_TYPE
@@ -222,6 +202,31 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 
 #include "mul_mm_id_funcs.glsl"
+#ifdef MULMAT_QUANT
+
+uint mm_load_vec_a() {
+    switch (MmTypeA) {
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+        return (BLOCK_SIZE * 16u <= BM * BK && BK >= 16u) ? 16u : 8u;
+    case GGML_TYPE_Q1_0:
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q6_K:
+        return 8u;
+    case GGML_TYPE_Q2_0:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q8_0:
+        return 4u;
+    default:
+        return 2u;
+    }
+}
+#endif
+
 #include "mul_mm_funcs.glsl"
 
 #ifdef MULMAT_QUANT
