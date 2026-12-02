@@ -53,8 +53,21 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
                        fma(FLOAT_TYPE(b96[l]),  sc1_1[2] * qs_u32_6[l  ],
                        fma(FLOAT_TYPE(b112[l]), sc1_1[3] * qs_u32_6[l+2], sum1))))))));
             }
-            const FLOAT_TYPE sum2 = dot(vec4(b0.x + b0.y, b16.x + b16.y, b32.x + b32.y, b48.x + b48.y), sc2_0)
-                                  + dot(vec4(b64.x + b64.y, b80.x + b80.y, b96.x + b96.y, b112.x + b112.y), sc2_1);
+            FLOAT_TYPE sum2 = FLOAT_TYPE(dot(vec4(b0.x + b0.y, b16.x + b16.y, b32.x + b32.y, b48.x + b48.y), sc2_0)
+                                       + dot(vec4(b64.x + b64.y, b80.x + b80.y, b96.x + b96.y, b112.x + b112.y), sc2_1));
+            if (isinf(sum2) || isnan(sum2)) {
+                sum2 = FLOAT_TYPE(0.0);
+                [[unroll]] for (int l = 0; l < 2; ++l) {
+                    sum2 = fma(FLOAT_TYPE(b0[l]),   FLOAT_TYPE(sc2_0[0]),
+                           fma(FLOAT_TYPE(b16[l]),  FLOAT_TYPE(sc2_0[1]),
+                           fma(FLOAT_TYPE(b32[l]),  FLOAT_TYPE(sc2_0[2]),
+                           fma(FLOAT_TYPE(b48[l]),  FLOAT_TYPE(sc2_0[3]),
+                           fma(FLOAT_TYPE(b64[l]),  FLOAT_TYPE(sc2_1[0]),
+                           fma(FLOAT_TYPE(b80[l]),  FLOAT_TYPE(sc2_1[1]),
+                           fma(FLOAT_TYPE(b96[l]),  FLOAT_TYPE(sc2_1[2]),
+                           fma(FLOAT_TYPE(b112[l]), FLOAT_TYPE(sc2_1[3]), sum2))))))));
+                }
+            }
             temp[j][n] = fma(dm.x, sum1, fma(-dm.y, sum2, temp[j][n]));
         }
     }
