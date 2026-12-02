@@ -12738,6 +12738,12 @@ static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *
     return rope;
 }
 
+static int ggml_vk_rms_norm_vec4_aligned(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+    const size_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const size_t off = ggml_vk_descriptor_offset(ggml_vk_tensor_buffer_offset(ctx, t), align, ggml_type_size(t->type));
+    return (off & 15u) == 0u;
+}
+
 static void ggml_vk_rms_norm_finish(ggml_backend_vk_context * ctx, const ggml_tensor * src0) {
     if (ctx->do_add_rms_partials_offset_calculation) {
         ctx->prealloc_size_add_rms_partials_offset += ggml_vk_rms_partials_size(ctx, src0);
@@ -12792,7 +12798,11 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         const ggml_tensor * post_scale = do_post_multiply ?
             (dst->src[0] == add ? dst->src[1] : dst->src[0]) : src0;
 
-        const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
+        const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) :
+            (uint32_t)(ggml_vk_rms_norm_vec4_aligned(ctx, src0) &&
+                       ggml_vk_rms_norm_vec4_aligned(ctx, weight) &&
+                       ggml_vk_rms_norm_vec4_aligned(ctx, residual) &&
+                       ggml_vk_rms_norm_vec4_aligned(ctx, dst));
         vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, weight, dst, op_params[0], num_partials);
         init_pushconst_tensor_offsets(ctx, pc, src0, weight, residual, post_scale, dst);
 
@@ -12853,7 +12863,10 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         src1 = src0;
     }
 
-    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
+    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) :
+        (uint32_t)(ggml_vk_rms_norm_vec4_aligned(ctx, src0) &&
+                   ggml_vk_rms_norm_vec4_aligned(ctx, src1) &&
+                   ggml_vk_rms_norm_vec4_aligned(ctx, dst));
     vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials, post_scale);
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||

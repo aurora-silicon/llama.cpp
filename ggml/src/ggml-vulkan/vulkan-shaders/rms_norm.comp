@@ -56,6 +56,16 @@ layout (constant_id = 1) const bool do_multiply = false;
 layout (constant_id = 2) const uint post_op = 0;
 #endif
 
+#if !RMS_NORM_ROPE_FUSION && !RMS_NORM_SET_ROWS_FUSION && !defined(DATA_A_BF16) && !defined(DATA_B_BF16) && !defined(DATA_C_BF16) && !defined(DATA_D_BF16)
+#define RMS_NORM_VEC4 1
+layout (binding = 0) readonly buffer A_V4 {vec4 data_a_v4[];};
+layout (binding = 1) readonly buffer B_V4 {vec4 data_b_v4[];};
+layout (binding = 2) writeonly buffer D_V4 {vec4 data_d_v4[];};
+#if RMS_NORM_ADD_FUSION
+layout (binding = 3) readonly buffer C_V4 {vec4 data_c_v4[];};
+#endif
+#endif
+
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
 void rms_norm(uint num_iters) {
@@ -237,6 +247,145 @@ void rms_norm(uint num_iters) {
     }
 }
 
+#if defined(RMS_NORM_VEC4)
+void rms_norm_vec4(uint num_iters_v4) {
+    const uint ncols     = p.ne00;
+    const uint ncols_v4  = ncols >> 2;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row       = gl_WorkGroupID.x;
+    const uint tid       = gl_LocalInvocationID.x;
+
+    const uint stride_row     = p.nb01;
+    const uint stride_channel = p.nb02;
+    const uint stride_sample  = p.nb03;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+#if USE_SUBGROUP_ADD
+            if (gl_NumSubgroups > 1) {
+                barrier();
+            }
+#else
+            barrier();
+#endif
+            const uint32_t a_off = (samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset()) >> 2;
+            const uint32_t b_off = (src1_idx(0, row, channel, samp) + get_boffset()) >> 2;
+            const uint32_t d_off = (((samp*nchannels + channel)*nrows + row)*ncols + get_doffset()) >> 2;
+            const uint ne10_v4   = p.ne10 >> 2;
+
+            FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
+            vec4 x_cache[4];
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters_v4; col += BLOCK_SIZE, ++idx) {
+                vec4 xv = vec4(0.0f);
+                if (col < ncols_v4) {
+                    xv = data_a_v4[a_off + col];
+                }
+                if (num_iters_v4 <= 4) {
+                    x_cache[idx] = xv;
+                }
+                sum += dot(xv, xv);
+            }
+
+#if USE_SUBGROUP_ADD
+            sum = subgroupAdd(sum);
+            if (gl_NumSubgroups > 1) {
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum;
+                }
+                barrier();
+                sum = FLOAT_TYPE(0.0f);
+                if (gl_NumSubgroups <= 4) {
+                    [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+                        sum += sumsh[i];
+                    }
+                } else {
+                    for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                        sum += sumsh[i];
+                    }
+                    sum = subgroupAdd(sum);
+                }
+            }
+#else
+            sumsh[tid] = sum;
+            barrier();
+            [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                if (tid < s) {
+                    sum += sumsh[tid + s];
+                    sumsh[tid] = sum;
+                }
+                barrier();
+            }
+            sum = sumsh[0];
+#endif
+
+            const FLOAT_TYPE mean  = sum / FLOAT_TYPE(ncols);
+            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+
+            if (do_multiply) {
+                if (ncols > p.ne10) {
+                    [[unroll]] for (uint col = tid, idx = 0; idx < num_iters_v4; col += BLOCK_SIZE, ++idx) {
+                        if (col >= ncols_v4) {
+                            continue;
+                        }
+                        const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
+                        vec4 value = scale * xv * data_b_v4[b_off + (col % ne10_v4)];
+#if RMS_NORM_ADD_FUSION
+                        if (post_op == 2u) {
+                            const vec4 c_val = data_c_v4[d_off + col];
+                            value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= data_c_v4[d_off + col];
+                        } else {
+                            value += data_c_v4[d_off + col];
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
+                        }
+#endif
+                        data_d_v4[d_off + col] = value;
+                    }
+                } else {
+                    [[unroll]] for (uint col = tid, idx = 0; idx < num_iters_v4; col += BLOCK_SIZE, ++idx) {
+                        if (col >= ncols_v4) {
+                            continue;
+                        }
+                        const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
+                        vec4 value = scale * xv * data_b_v4[b_off + col];
+#if RMS_NORM_ADD_FUSION
+                        if (post_op == 2u) {
+                            const vec4 c_val = data_c_v4[d_off + col];
+                            value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= data_c_v4[d_off + col];
+                        } else {
+                            value += data_c_v4[d_off + col];
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
+                        }
+#endif
+                        data_d_v4[d_off + col] = value;
+                    }
+                }
+            } else {
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters_v4; col += BLOCK_SIZE, ++idx) {
+                    if (col >= ncols_v4) {
+                        continue;
+                    }
+                    const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
+                    precise vec4 norm = scale * xv;
+                    precise vec4 scaled = norm * FLOAT_TYPE(p.param2);
+                    data_d_v4[d_off + col] = scaled;
+                }
+            }
+        }
+    }
+}
+#endif
+
 void main() {
 #if RMS_NORM_ROPE_FUSION
     const uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -244,6 +393,29 @@ void main() {
 #else
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling
+#if defined(RMS_NORM_VEC4)
+    if (p.param3 != 0 &&
+        (p.ne00 & 3u) == 0u && (p.nb01 & 3u) == 0u && (p.nb02 & 3u) == 0u && (p.nb03 & 3u) == 0u &&
+        (get_aoffset() & 3u) == 0u && (get_doffset() & 3u) == 0u &&
+        (!do_multiply || ((p.ne10 & 3u) == 0u && (p.nb11 & 3u) == 0u && (p.nb12 & 3u) == 0u && (p.nb13 & 3u) == 0u && (get_boffset() & 3u) == 0u))) {
+        const uint ncols_v4 = p.ne00 >> 2;
+        const uint num_blocks_v4 = (ncols_v4 + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        if (!UNROLL || num_blocks_v4 > 8) {
+            rms_norm_vec4(num_blocks_v4);
+        } else if (num_blocks_v4 > 4) {
+            rms_norm_vec4(8);
+        } else if (num_blocks_v4 == 4) {
+            rms_norm_vec4(4);
+        } else if (num_blocks_v4 == 3) {
+            rms_norm_vec4(3);
+        } else if (num_blocks_v4 == 2) {
+            rms_norm_vec4(2);
+        } else if (num_blocks_v4 == 1) {
+            rms_norm_vec4(1);
+        }
+        return;
+    }
+#endif
     uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     if (!UNROLL || num_blocks > 32) {
         rms_norm(num_blocks);
