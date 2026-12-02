@@ -9486,6 +9486,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    // For tiny row tiles, FA_COOPMAT1 (Br=16, Bc=64) wastes most of its 16-row
+    // matrix tile and caps split_k at 64-token blocks. Use FA_SCALAR (Br=2/4, Bc=32)
+    // when N <= 2 (87.5% padded rows) or when N <= 4 and split_k leaves at most one
+    // Bc-sized KV block per workgroup.
+    if (tuning_params.path == FA_COOPMAT1 && gqa_tok == 1 && !use_sparse) {
+        const uint64_t base_wgs = (uint64_t)(gqa_ratio > 1 ? workgroups_x : CEIL_DIV(N, tuning_params.block_rows)) * workgroups_y * workgroups_z;
+        const uint32_t max_splits = std::max(1u, (uint32_t)((shader_core_count * 2u) / base_wgs));
+        const bool single_k_block = (uint64_t)KV <= (uint64_t)tuning_params.block_cols * max_splits;
+        if (N <= 2 || (N <= 4 && single_k_block)) {
+            vk_fa_tuning_params scalar_params = get_fa_tuning_params_scalar(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);
+            if (ggml_vk_flash_attn_scalar_shmem_support(ctx->device, scalar_params, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                tuning_params = scalar_params;
+            }
+        }
+    }
+
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
