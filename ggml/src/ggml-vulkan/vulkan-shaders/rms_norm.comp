@@ -52,7 +52,8 @@ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
-layout (constant_id = 2) const bool do_post_multiply = false;
+// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply by silu(c)
+layout (constant_id = 2) const uint post_op = 0;
 #endif
 
 #if !RMS_NORM_ROPE_FUSION && !RMS_NORM_SET_ROWS_FUSION && !defined(DATA_A_BF16) && !defined(DATA_B_BF16) && !defined(DATA_C_BF16) && !defined(DATA_D_BF16)
@@ -83,7 +84,13 @@ void rms_norm(uint num_iters) {
     // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+#if USE_SUBGROUP_ADD && !RMS_NORM_ROPE_FUSION
+            if (gl_NumSubgroups > 1) {
+                barrier();
+            }
+#else
             barrier();
+#endif
 
             uint32_t a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
             uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
@@ -103,33 +110,43 @@ void rms_norm(uint num_iters) {
                 sum += xi * xi;
             }
 #else
+#if !RMS_NORM_ROPE_FUSION
+            FLOAT_TYPE x_cache[4];
+#endif
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
                 FLOAT_TYPE xi = FLOAT_TYPE(0);
                 if (col < ncols) {
                     xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
                 }
+#if !RMS_NORM_ROPE_FUSION
+                if (num_iters <= 4) {
+                    x_cache[idx] = xi;
+                }
+#endif
                 sum += xi * xi;
             }
 #endif
 
             #if USE_SUBGROUP_ADD
                 sum = subgroupAdd(sum);
-                if (subgroupElect()) {
-                    sumsh[gl_SubgroupID] = sum;
-                }
-                barrier();
-                sum = FLOAT_TYPE(0.0f);
-                if(gl_NumSubgroups <= 4) { // fast path to skip the 2nd subgroupAdd
-                    [[unroll]] for(uint i=0; i < gl_NumSubgroups; ++i) {
-                        sum += sumsh[i];
+                if (gl_NumSubgroups > 1) {
+                    if (subgroupElect()) {
+                        sumsh[gl_SubgroupID] = sum;
                     }
-                }
-                else {
-                    // Each subgroup reads the partials, so one workgroup barrier is enough.
-                    for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
-                        sum += sumsh[i];
+                    barrier();
+                    sum = FLOAT_TYPE(0.0f);
+                    if(gl_NumSubgroups <= 4) { // fast path to skip the 2nd subgroupAdd
+                        [[unroll]] for(uint i=0; i < gl_NumSubgroups; ++i) {
+                            sum += sumsh[i];
+                        }
                     }
-                    sum = subgroupAdd(sum);
+                    else {
+                        // Each subgroup reads the partials, so one workgroup barrier is enough.
+                        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                            sum += sumsh[i];
+                        }
+                        sum = subgroupAdd(sum);
+                    }
                 }
             #else
                 sumsh[tid] = sum;
@@ -163,11 +180,17 @@ void rms_norm(uint num_iters) {
                         if (col >= ncols) {
                             continue;
                         }
-                        FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
+                        const FLOAT_TYPE xi = (num_iters <= 4) ? x_cache[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                        FLOAT_TYPE value = scale * xi * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
 #if RMS_NORM_ADD_FUSION
-                        value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
-                        if (do_post_multiply) {
-                            value *= FLOAT_TYPE(data_e[0]);
+                        if (post_op == 2u) {
+                            const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                            value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else {
+                            value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
                         }
 #endif
                         data_d[d_offset + col] = FLOAT_TO_D(value);
@@ -177,11 +200,17 @@ void rms_norm(uint num_iters) {
                         if (col >= ncols) {
                             continue;
                         }
-                        FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
+                        const FLOAT_TYPE xi = (num_iters <= 4) ? x_cache[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                        FLOAT_TYPE value = scale * xi * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
 #if RMS_NORM_ADD_FUSION
-                        value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
-                        if (do_post_multiply) {
-                            value *= FLOAT_TYPE(data_e[0]);
+                        if (post_op == 2u) {
+                            const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                            value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else {
+                            value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
                         }
 #endif
                         data_d[d_offset + col] = FLOAT_TO_D(value);
@@ -192,7 +221,8 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    const FLOAT_TYPE xi = (num_iters <= 4) ? x_cache[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    data_d[d_offset + col] = FLOAT_TO_D(scale * xi);
                 }
             }
 #endif
@@ -297,9 +327,14 @@ void rms_norm_vec4(uint num_iters_v4) {
                         const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
                         vec4 value = scale * xv * data_b_v4[b_off + (col % ne10_v4)];
 #if RMS_NORM_ADD_FUSION
-                        value += data_c_v4[d_off + col];
-                        if (do_post_multiply) {
-                            value *= FLOAT_TYPE(data_e[0]);
+                        if (post_op == 2u) {
+                            const vec4 c_val = data_c_v4[d_off + col];
+                            value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else {
+                            value += data_c_v4[d_off + col];
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
                         }
 #endif
                         data_d_v4[d_off + col] = value;
@@ -312,9 +347,14 @@ void rms_norm_vec4(uint num_iters_v4) {
                         const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
                         vec4 value = scale * xv * data_b_v4[b_off + col];
 #if RMS_NORM_ADD_FUSION
-                        value += data_c_v4[d_off + col];
-                        if (do_post_multiply) {
-                            value *= FLOAT_TYPE(data_e[0]);
+                        if (post_op == 2u) {
+                            const vec4 c_val = data_c_v4[d_off + col];
+                            value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else {
+                            value += data_c_v4[d_off + col];
+                            if (post_op == 1u) {
+                                value *= FLOAT_TYPE(data_e[0]);
+                            }
                         }
 #endif
                         data_d_v4[d_off + col] = value;

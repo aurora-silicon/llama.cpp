@@ -8,6 +8,7 @@ layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint TOKENS_PER_WG = 16;
 layout(constant_id = 2) const bool APPLY_BIAS = false;
 layout(constant_id = 3) const bool APPLY_SILU = false;
+layout(constant_id = 4) const bool UPDATE_STATE = false;
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
 
@@ -15,6 +16,8 @@ layout(binding = 0) readonly buffer Src0 { float src0[]; };
 layout(binding = 1) readonly buffer Src1 { float src1[]; };
 layout(binding = 2) readonly buffer Bias { float bias[]; };
 layout(binding = 3) buffer Dst { float dst[]; };
+layout(binding = 4) readonly buffer XBuf { float x_buf[]; };
+layout(binding = 5) writeonly buffer StateDst { float state_dst[]; };
 
 layout(push_constant) uniform PushConstants {
     uint nb01; uint nb02;
@@ -32,8 +35,47 @@ void main() {
         return;
     }
 
-    const uint src0_base = i3 * (nb02 / 4) + i2 + i1 * (nb01 / 4);
     const uint src1_base = i1 * (nb11 / 4);
+
+    if (UPDATE_STATE) {
+        const uint nc_prev = nc - 1u;
+        const uint s_base = (i3 * nr + i1) * nc_prev;
+        const float x_new = x_buf[i3 * nr + i1];
+        float sum = 0.0;
+        if (nc == 4u) {
+            const float s0 = src0[s_base + 0u];
+            const float s1 = src0[s_base + 1u];
+            const float s2 = src0[s_base + 2u];
+            state_dst[s_base + 0u] = s1;
+            state_dst[s_base + 1u] = s2;
+            state_dst[s_base + 2u] = x_new;
+            sum = dot(
+                vec4(s0, s1, s2, x_new),
+                vec4(src1[src1_base], src1[src1_base + 1u], src1[src1_base + 2u], src1[src1_base + 3u])
+            );
+        } else {
+            const float s0 = src0[s_base];
+            sum = s0 * src1[src1_base];
+            for (uint k = 1u; k < nc_prev; k++) {
+                const float sk = src0[s_base + k];
+                state_dst[s_base + k - 1u] = sk;
+                sum += sk * src1[src1_base + k];
+            }
+            state_dst[s_base + nc_prev - 1u] = x_new;
+            sum += x_new * src1[src1_base + nc_prev];
+        }
+        if (APPLY_BIAS) {
+            sum += bias[i1];
+        }
+        if (APPLY_SILU) {
+            sum = sum / (1.0f + exp(-sum));
+        }
+        const uint dst_idx = i3 * (dst_nb2 / 4) + i1;
+        dst[dst_idx] = sum;
+        return;
+    }
+
+    const uint src0_base = i3 * (nb02 / 4) + i2 + i1 * (nb01 / 4);
 
     float sum = 0.0;
 
