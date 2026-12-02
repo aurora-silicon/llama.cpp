@@ -53,21 +53,23 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
                        fma(FLOAT_TYPE(b96[l]),  sc1_1[2] * qs_u32_6[l  ],
                        fma(FLOAT_TYPE(b112[l]), sc1_1[3] * qs_u32_6[l+2], sum1))))))));
             }
-            // Scale each activation lane by 0.5 before summing (precise prevents algebraic re-factoring
-            // to (a + b) * 0.5) so finite F32 inputs cannot overflow to inf before multiplying by a zero
-            // min scale, then restore *2 on dm.y.
+            // Scale each activation lane by 2^-8 before summing (precise prevents algebraic re-factoring
+            // to (a + b) * 2^-8). With 16 lanes and 4-bit min scales <= 15, |sum2| <= (240/256) * FLT_MAX,
+            // so no intermediate dot or final sum2 can overflow on finite F32 inputs before cancellation or
+            // multiplying by dm.y == 0; restore *256 on dm.y (float16 <= 65504, exact in F32).
             precise vec4 s2_0 = vec4(
-                fma(b0.x,  0.5, b0.y  * 0.5),
-                fma(b16.x, 0.5, b16.y * 0.5),
-                fma(b32.x, 0.5, b32.y * 0.5),
-                fma(b48.x, 0.5, b48.y * 0.5));
+                fma(b0.x,  1.0 / 256.0, b0.y  * (1.0 / 256.0)),
+                fma(b16.x, 1.0 / 256.0, b16.y * (1.0 / 256.0)),
+                fma(b32.x, 1.0 / 256.0, b32.y * (1.0 / 256.0)),
+                fma(b48.x, 1.0 / 256.0, b48.y * (1.0 / 256.0)));
             precise vec4 s2_1 = vec4(
-                fma(b64.x,  0.5, b64.y  * 0.5),
-                fma(b80.x,  0.5, b80.y  * 0.5),
-                fma(b96.x,  0.5, b96.y  * 0.5),
-                fma(b112.x, 0.5, b112.y * 0.5));
+                fma(b64.x,  1.0 / 256.0, b64.y  * (1.0 / 256.0)),
+                fma(b80.x,  1.0 / 256.0, b80.y  * (1.0 / 256.0)),
+                fma(b96.x,  1.0 / 256.0, b96.y  * (1.0 / 256.0)),
+                fma(b112.x, 1.0 / 256.0, b112.y * (1.0 / 256.0)));
             const FLOAT_TYPE sum2 = FLOAT_TYPE(dot(s2_0, sc2_0) + dot(s2_1, sc2_1));
-            temp[j][n] = fma(dm.x, sum1, fma(dm.y * FLOAT_TYPE(-2.0), sum2, temp[j][n]));
+            precise const FLOAT_TYPE dmin_scaled = dm.y * FLOAT_TYPE(-256.0);
+            temp[j][n] = fma(dm.x, sum1, fma(dmin_scaled, sum2, temp[j][n]));
         }
     }
 }
