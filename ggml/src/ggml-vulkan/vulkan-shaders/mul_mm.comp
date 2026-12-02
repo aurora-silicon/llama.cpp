@@ -206,15 +206,15 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 uint mm_load_vec_a() {
     switch (MmTypeA) {
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_1:
     case GGML_TYPE_Q2_K:
     case GGML_TYPE_Q3_K:
     case GGML_TYPE_Q4_K:
     case GGML_TYPE_Q5_K:
         return (BLOCK_SIZE * 16u <= BM * BK && BK >= 16u) ? 16u : 8u;
     case GGML_TYPE_Q1_0:
-    case GGML_TYPE_Q4_0:
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q5_1:
     case GGML_TYPE_Q6_K:
         return 8u;
     case GGML_TYPE_Q2_0:

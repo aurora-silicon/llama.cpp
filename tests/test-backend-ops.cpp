@@ -4085,17 +4085,25 @@ struct test_norm_scale : public test_case {
     const float eps;
     const bool rms;
     const float scale;
+    const std::string init_mode; // "uniform", "half_row", "bf16_round"
+    const float bias;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, eps, rms, scale);
+        if (init_mode == "uniform" && bias == 0.0f) {
+            return VARS_TO_STR5(type, ne, eps, rms, scale);
+        }
+        return VARS_TO_STR7(type, ne, eps, rms, scale, init_mode, bias);
     }
 
     test_norm_scale(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             float eps = 1e-6f,
             bool rms = false,
-            float scale = 1.5f)
-        : type(type), ne(ne), eps(eps), rms(rms), scale(scale) {}
+            float scale = 1.5f,
+            std::string init_mode = "uniform",
+            float bias = 0.0f)
+        : type(type), ne(ne), eps(eps), rms(rms), scale(scale),
+          init_mode(std::move(init_mode)), bias(bias) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4109,10 +4117,54 @@ struct test_norm_scale : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * n = rms ? ggml_rms_norm(ctx, a, eps) : ggml_norm(ctx, a, eps);
-        ggml_tensor * out = ggml_scale(ctx, n, scale);
+        ggml_tensor * out = bias != 0.0f ? ggml_scale_bias(ctx, n, scale, bias) : ggml_scale(ctx, n, scale);
         ggml_set_name(out, "out");
 
         return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (init_mode == "half_row") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    init_tensor_uniform(t, 0.5f, 0.5f);
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        if (init_mode == "bf16_round") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    const size_t nels = ggml_nelements(t);
+                    std::vector<float> vals(nels);
+                    for (size_t i = 0; i < nels; ++i) {
+                        vals[i] = (i & 1u) ? 2.0f : 1.0f;
+                    }
+                    if (t->type == GGML_TYPE_BF16) {
+                        std::vector<ggml_bf16_t> bf16_vals(nels);
+                        for (size_t i = 0; i < nels; ++i) {
+                            bf16_vals[i] = ggml_fp32_to_bf16(vals[i]);
+                        }
+                        ggml_backend_tensor_set(t, bf16_vals.data(), 0, nels * sizeof(ggml_bf16_t));
+                    } else {
+                        ggml_backend_tensor_set(t, vals.data(), 0, nels * sizeof(float));
+                    }
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        test_case::initialize_tensors(ctx);
+    }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
     }
 };
 
@@ -4404,6 +4456,109 @@ struct test_rms_norm_mul_silu_mul : public test_case {
 
     double max_nmse_err() override {
         if (type == GGML_TYPE_BF16 || type_gate == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
+    }
+};
+
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_MUL
+struct test_rms_norm_mul_mul : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const int weight_broadcast; // >0: {ne[0], weight_broadcast}, <0: {ne[0] / -weight_broadcast, 1}, 0: full ne
+    const bool swap_mul;
+    const bool pre_add;         // precede RMS_NORM with ADD (single-row F32 triggers ADD_RMS_NORM_PARTIALS)
+    const std::string mul2_mode; // "external", "bf16_overflow", "from_mul", "from_rms"
+    const ggml_type type_w;
+    const ggml_type type_w2;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR9(type, ne, eps, weight_broadcast, swap_mul, pre_add, mul2_mode, type_w, type_w2);
+    }
+
+    test_rms_norm_mul_mul(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 4, 2, 1},
+            float eps = 1e-6f, int weight_broadcast = 1, bool swap_mul = false,
+            bool pre_add = false,
+            std::string mul2_mode = "external",
+            ggml_type type_w = GGML_TYPE_F32,
+            ggml_type type_w2 = GGML_TYPE_COUNT)
+        : type(type), ne(ne), eps(eps), weight_broadcast(weight_broadcast), swap_mul(swap_mul),
+          pre_add(pre_add), mul2_mode(std::move(mul2_mode)), type_w(type_w),
+          type_w2(type_w2 == GGML_TYPE_COUNT ? type : type_w2) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+        if (pre_add) {
+            ggml_tensor * a1 = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(a1, "a1");
+            a = ggml_add(ctx, a, a1);
+            ggml_set_name(a, "a_add");
+        }
+
+        ggml_tensor * w = nullptr;
+        if (weight_broadcast > 0) {
+            w = ggml_new_tensor_2d(ctx, type_w, ne[0], weight_broadcast);
+        } else if (weight_broadcast < 0) {
+            w = ggml_new_tensor_2d(ctx, type_w, ne[0] / (-weight_broadcast), 1);
+        } else {
+            w = ggml_new_tensor(ctx, type_w, 4, ne.data());
+        }
+        ggml_set_name(w, "w");
+
+        ggml_tensor * norm = ggml_rms_norm(ctx, a, eps);
+        ggml_set_name(norm, "norm");
+
+        ggml_tensor * mul1 = swap_mul ? ggml_mul(ctx, w, norm) : ggml_mul(ctx, norm, w);
+        ggml_set_name(mul1, "mul1");
+
+        ggml_tensor * second = nullptr;
+        if (mul2_mode == "external" || mul2_mode == "bf16_overflow") {
+            second = ggml_new_tensor(ctx, type_w2, 4, ne.data());
+            ggml_set_name(second, "w2");
+        } else if (mul2_mode == "from_mul") {
+            second = mul1;
+        } else if (mul2_mode == "from_rms") {
+            second = norm;
+        } else {
+            GGML_ABORT("unknown mul2_mode %s", mul2_mode.c_str());
+        }
+
+        ggml_tensor * out = swap_mul ? ggml_mul(ctx, second, mul1) : ggml_mul(ctx, mul1, second);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (mul2_mode == "bf16_overflow") {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "a") == 0) {
+                    init_tensor_uniform(t, 1.0f, 1.0f);
+                } else if (strcmp(t->name, "w") == 0) {
+                    init_tensor_uniform(t, 3.4e38f, 3.4e38f);
+                } else if (strcmp(t->name, "w2") == 0) {
+                    init_tensor_uniform(t, 0.5f, 0.5f);
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+        test_case::initialize_tensors(ctx);
+    }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_BF16 || type_w2 == GGML_TYPE_BF16) {
             return 1e-4;
         }
         return test_case::max_nmse_err();
@@ -9603,6 +9758,154 @@ struct test_mul_mat_pos : public test_mul_mat {
     }
 };
 
+// mul_mat with large finite F32 activations (2^127) and a zero min scale on quantized src0:
+// grouped activation sums overflow to inf before multiplying by sc == 0, which must stay finite zero rather than NaN
+struct test_mul_mat_zero_min_overflow : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_min_overflow=1";
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return max_diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(t->type);
+                std::vector<float> data(nels, 0.0f);
+                // Keep subblocks 0..6 all zero (min scale == 0) while subblock 7 has a non-zero min so dmin != 0.
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = bs - 32; i < bs; ++i) {
+                        data[sb + i] = -1.0f;
+                    }
+                }
+                std::vector<uint8_t> dataq(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, data.data(), dataq.data(), 0, nels / t->ne[0], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(type_a);
+                const float large = std::ldexp(1.0f, 127);
+                std::vector<float> data(nels, 0.0f);
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = 0; i < bs - 32; ++i) {
+                        data[sb + i] = large;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// mul_mat with large finite F32 activations (2^127) and a zero min scale on quantized Q2_K src0:
+// pair sums overflow to inf before multiplying by sc2 == 0, which must stay finite zero rather than NaN
+struct test_mul_mat_q2k_zero_min_overflow : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_min_overflow=1";
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return max_diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(t->type);
+                std::vector<float> data(nels, 0.0f);
+                // Keep subblocks 0..13 all zero (min scale == 0) while subblocks 14..15 have a non-zero min so dmin != 0.
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = bs - 32; i < bs; ++i) {
+                        data[sb + i] = -1.0f;
+                    }
+                }
+                std::vector<uint8_t> dataq(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, data.data(), dataq.data(), 0, nels / t->ne[0], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(type_a);
+                const float large = std::ldexp(1.0f, 127);
+                std::vector<float> data(nels, 0.0f);
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = 0; i < bs - 32; ++i) {
+                        data[sb + i] = large;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// mul_mat with stored Q6_K q == 32 (decoded 0) and large finite F32 activations (2^124):
+// splitting dot(b, q) and -32 * sum(b) overflows to opposite infinities (+inf - inf = NaN)
+struct test_mul_mat_q6k_zero_q_overflow : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_q_overflow=1";
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return max_diff;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(t->type);
+                std::vector<float> data(nels, 0.0f);
+                // Non-zero element at lane 0 gives subblock 0 a non-zero scale while lanes 1..15 quantize to q == 32 (0).
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    data[sb] = 1.0f;
+                }
+                std::vector<uint8_t> dataq(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, data.data(), dataq.data(), 0, nels / t->ne[0], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                const size_t nels = ggml_nelements(t);
+                const size_t bs = ggml_blck_size(type_a);
+                const float large = std::ldexp(1.0f, 124);
+                std::vector<float> data(nels, 0.0f);
+                for (size_t sb = 0; sb < nels; sb += bs) {
+                    for (size_t i = 1; i < 16; ++i) {
+                        data[sb + i] = large;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -13525,6 +13828,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // focused RMS_NORM + SCALE edge cases:
+    // - F32 row=0.5, eps=0, factor=2^127: must apply scale after normalization (finite 2^127, no Inf from premultiplying inversesqrt*scale)
+    // - F32 non-zero bias: must not fuse
+    // - BF16 uniform / half_row / intermediate rounding-overflow: must preserve intermediate BF16 store
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  {  128, 4, 2, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  { 5120, 2, 1, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32,  {  128, 4, 2, 1 }, 1e-6f, true, 1.5f, "uniform", 0.25f));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 1e-6f, true, 1.5f, "uniform"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 0.0f, true, std::ldexp(1.0f, 127), "half_row"));
+    test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, {  128, 4, 2, 1 }, 0.0f, true, 2.684e38f, "bf16_round"));
+
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_BF16, {64, 5, 4, 3}, false, 1e-6f, true));
@@ -13645,6 +13959,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_BF16, { 128, 4, 2, 1 }, 1e-6f, 1, false, "external",      GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_mul",      GGML_TYPE_F32,  GGML_TYPE_F32));
     test_cases.emplace_back(new test_rms_norm_mul_silu_mul(GGML_TYPE_F32,  { 128, 4, 2, 1 }, 1e-6f, 1, false, "from_rms",      GGML_TYPE_F32,  GGML_TYPE_F32));
+
+    // RMS_NORM + MUL + MUL: fused F32 (normal, broadcast, swapped, partials path)
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  0, true,  false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {  2048, 1, 1, 1 }, 1e-6f,  0, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {  2048, 1, 1, 1 }, 1e-6f, -2, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  { 16384, 1, 1, 1 }, 1e-6f,  0, false, true,  "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    // must not fuse: bf16 activations (intermediate BF16 rounding/overflow), bf16 weight, or internal/repeated operands
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "bf16_overflow", GGML_TYPE_F32,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "bf16_overflow", GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_BF16, {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "external",      GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "from_mul",      GGML_TYPE_F32,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_rms_norm_mul_mul(GGML_TYPE_F32,  {   128, 4, 2, 1 }, 1e-6f,  1, false, false, "from_rms",      GGML_TYPE_F32,  GGML_TYPE_F32));
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));
@@ -14088,6 +14417,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_pos(type_a, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
         }
     }
+    // large finite F32 activations (2^127) with a zero min scale must stay finite zero rather than NaN
+    test_cases.emplace_back(new test_mul_mat_zero_min_overflow(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_min_overflow(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q2k_zero_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q2k_zero_min_overflow(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
+    // stored Q6_K q == 32 (decoded 0) with large finite F32 activations (2^124) must stay finite zero rather than NaN
+    test_cases.emplace_back(new test_mul_mat_q6k_zero_q_overflow(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q6k_zero_q_overflow(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 1, 2048, {1, 1}, {1, 1}));
     // CUDA few-row MMQ: 1-3 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units (one unit per ring stage)
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
@@ -15906,6 +16243,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  32, 1, 1, use_sigmoid, has_state_cpy));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 4, 1, use_sigmoid, has_state_cpy));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 8, 128, 1, 2, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 1, 1, use_sigmoid, has_state_cpy, true));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 16, 1, use_sigmoid, has_state_cpy));
+            test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4, 128, 16, 1, use_sigmoid, has_state_cpy, true));
             test_cases.emplace_back(new test_gated_delta_net_sigmoid_cpy_fusion(GGML_TYPE_F32, 4,  64, 1, 1, use_sigmoid, has_state_cpy, true));
         }
     }

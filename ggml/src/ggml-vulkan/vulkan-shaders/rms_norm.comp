@@ -52,7 +52,7 @@ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
-// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply by silu(c)
+// 0 = add residual, 1 = add residual then scalar multiply, 2 = elementwise multiply by silu(c), 3 = elementwise multiply
 layout (constant_id = 2) const uint post_op = 0;
 #endif
 
@@ -186,6 +186,8 @@ void rms_norm(uint num_iters) {
                         if (post_op == 2u) {
                             const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                         } else {
                             value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             if (post_op == 1u) {
@@ -206,6 +208,8 @@ void rms_norm(uint num_iters) {
                         if (post_op == 2u) {
                             const FLOAT_TYPE c_val = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             value *= c_val / (FLOAT_TYPE(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                         } else {
                             value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                             if (post_op == 1u) {
@@ -222,7 +226,9 @@ void rms_norm(uint num_iters) {
                         continue;
                     }
                     const FLOAT_TYPE xi = (num_iters <= 4) ? x_cache[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * xi);
+                    precise FLOAT_TYPE norm = scale * xi;
+                    precise FLOAT_TYPE scaled = norm * FLOAT_TYPE(p.param2);
+                    data_d[d_offset + col] = FLOAT_TO_D(scaled);
                 }
             }
 #endif
@@ -330,6 +336,8 @@ void rms_norm_vec4(uint num_iters_v4) {
                         if (post_op == 2u) {
                             const vec4 c_val = data_c_v4[d_off + col];
                             value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= data_c_v4[d_off + col];
                         } else {
                             value += data_c_v4[d_off + col];
                             if (post_op == 1u) {
@@ -350,6 +358,8 @@ void rms_norm_vec4(uint num_iters_v4) {
                         if (post_op == 2u) {
                             const vec4 c_val = data_c_v4[d_off + col];
                             value *= c_val / (vec4(1.0f) + exp(-c_val));
+                        } else if (post_op == 3u) {
+                            value *= data_c_v4[d_off + col];
                         } else {
                             value += data_c_v4[d_off + col];
                             if (post_op == 1u) {
@@ -366,7 +376,9 @@ void rms_norm_vec4(uint num_iters_v4) {
                         continue;
                     }
                     const vec4 xv = (num_iters_v4 <= 4) ? x_cache[idx] : data_a_v4[a_off + col];
-                    data_d_v4[d_off + col] = scale * xv;
+                    precise vec4 norm = scale * xv;
+                    precise vec4 scaled = norm * FLOAT_TYPE(p.param2);
+                    data_d_v4[d_off + col] = scaled;
                 }
             }
         }
