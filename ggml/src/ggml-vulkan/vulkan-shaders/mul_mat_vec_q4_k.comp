@@ -74,19 +74,15 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
             const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x),     q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));
             const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),      q4_8,  fma(FLOAT_TYPE(by20.y),  q4_9,  fma(FLOAT_TYPE(by20.z),  q4_10, FLOAT_TYPE(by20.w) *  q4_11)));
             const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x),     q4_12, fma(FLOAT_TYPE(by232.y), q4_13, fma(FLOAT_TYPE(by232.z), q4_14, FLOAT_TYPE(by232.w) * q4_15)));
-            FLOAT_TYPE smin =
-                fma((FLOAT_TYPE(by10.x)  + FLOAT_TYPE(by10.y))  + (FLOAT_TYPE(by10.z)  + FLOAT_TYPE(by10.w)),  sc2,
-                fma((FLOAT_TYPE(by132.x) + FLOAT_TYPE(by132.y)) + (FLOAT_TYPE(by132.z) + FLOAT_TYPE(by132.w)), sc3,
-                fma((FLOAT_TYPE(by20.x)  + FLOAT_TYPE(by20.y))  + (FLOAT_TYPE(by20.z)  + FLOAT_TYPE(by20.w)),  sc6,
-                    ((FLOAT_TYPE(by232.x) + FLOAT_TYPE(by232.y)) + (FLOAT_TYPE(by232.z) + FLOAT_TYPE(by232.w))) * sc7)));
-            if (isinf(smin) || isnan(smin)) {
-                smin =
-                    fma(FLOAT_TYPE(by10.x), sc2, fma(FLOAT_TYPE(by132.x), sc3, fma(FLOAT_TYPE(by20.x), sc6, fma(FLOAT_TYPE(by232.x), sc7,
-                    fma(FLOAT_TYPE(by10.y), sc2, fma(FLOAT_TYPE(by132.y), sc3, fma(FLOAT_TYPE(by20.y), sc6, fma(FLOAT_TYPE(by232.y), sc7,
-                    fma(FLOAT_TYPE(by10.z), sc2, fma(FLOAT_TYPE(by132.z), sc3, fma(FLOAT_TYPE(by20.z), sc6, fma(FLOAT_TYPE(by232.z), sc7,
-                    fma(FLOAT_TYPE(by10.w), sc2, fma(FLOAT_TYPE(by132.w), sc3, fma(FLOAT_TYPE(by20.w), sc6,     FLOAT_TYPE(by232.w) * sc7)))))))))))))));
-            }
-            temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+            // Scale each activation lane by 0.25 before summing (precise prevents algebraic re-factoring
+            // to (a + b) * 0.25) so finite F32 inputs cannot overflow to inf before multiplying by a zero
+            // min scale, then restore *4 on dm.y.
+            precise FLOAT_TYPE b10  = fma(FLOAT_TYPE(by10.x),  FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by10.y),  FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by10.z),  FLOAT_TYPE(0.25), FLOAT_TYPE(by10.w)  * FLOAT_TYPE(0.25))));
+            precise FLOAT_TYPE b132 = fma(FLOAT_TYPE(by132.x), FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by132.y), FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by132.z), FLOAT_TYPE(0.25), FLOAT_TYPE(by132.w) * FLOAT_TYPE(0.25))));
+            precise FLOAT_TYPE b20  = fma(FLOAT_TYPE(by20.x),  FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by20.y),  FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by20.z),  FLOAT_TYPE(0.25), FLOAT_TYPE(by20.w)  * FLOAT_TYPE(0.25))));
+            precise FLOAT_TYPE b232 = fma(FLOAT_TYPE(by232.x), FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by232.y), FLOAT_TYPE(0.25), fma(FLOAT_TYPE(by232.z), FLOAT_TYPE(0.25), FLOAT_TYPE(by232.w) * FLOAT_TYPE(0.25))));
+            const FLOAT_TYPE smin = fma(b10, sc2, fma(b132, sc3, fma(b20, sc6, b232 * sc7)));
+            temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(dm.y * FLOAT_TYPE(-4.0), smin, temp[j][n]));
         }
     }
 }
