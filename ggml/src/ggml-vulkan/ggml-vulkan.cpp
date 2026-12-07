@@ -4101,19 +4101,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_large3_f32_f16, "soft_max_large3_f32_f16", soft_max_large3_f32_f16_len, soft_max_large3_f32_f16_data, "main", 6, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 4 }, 1, true);
 
     const uint32_t rope_wg_y = std::clamp(device->subgroup_size, 32u, 64u);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32, "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32, "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32, "rope_multi_f32", rope_multi_f32_len, rope_multi_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f32, "rope_vision_f32", rope_vision_f32_len, rope_vision_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
+    // Fixed-32-wide integrated GPUs run ROPE as one workgroup per row, indexed from the 3D
+    // grid, instead of one invocation per pair with the row flattened into grid x: no
+    // per-invocation index divisions and half as many workgroups at decode shapes.
+    // rope_row_wg pairs per pass covers a 128-wide head in one pass.
+    device->rope_row_loop = ggml_vk_fixed_simd32_uma(device);
+    const uint32_t rope_row_wg = 64;
+    const std::array<uint32_t, 3> rope_denoms = device->rope_row_loop ? std::array<uint32_t, 3>{1, 1, 1} : std::array<uint32_t, 3>{1, 2 * rope_wg_y, 1};
+    const std::vector<uint32_t> rope_spec = device->rope_row_loop ? std::vector<uint32_t>{rope_row_wg, 1} : std::vector<uint32_t>{rope_wg_y, 0};
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32, "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32, "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32, "rope_multi_f32", rope_multi_f32_len, rope_multi_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f32, "rope_vision_f32", rope_vision_f32_len, rope_vision_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f16, "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f16, "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f16, "rope_multi_f16", rope_multi_f16_len, rope_multi_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f16, "rope_vision_f16", rope_vision_f16_len, rope_vision_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f16, "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f16, "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f16, "rope_multi_f16", rope_multi_f16_len, rope_multi_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f16, "rope_vision_f16", rope_vision_f16_len, rope_vision_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32_f16, "rope_norm_f32_f16", rope_norm_f32_f16_len, rope_norm_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32_f16, "rope_neox_f32_f16", rope_neox_f32_f16_len, rope_neox_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32_f16, "rope_multi_f32_f16", rope_multi_f32_f16_len, rope_multi_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 2 * rope_wg_y, 1}, { rope_wg_y }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32_f16, "rope_norm_f32_f16", rope_norm_f32_f16_len, rope_norm_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32_f16, "rope_neox_f32_f16", rope_neox_f32_f16_len, rope_neox_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32_f16, "rope_multi_f32_f16", rope_multi_f32_f16_len, rope_multi_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), rope_denoms, rope_spec, 1);
 
     for (uint32_t i = 0; i < num_argsort_pipelines; ++i) {
         uint32_t BLOCK_SIZE = 1u << std::min(i, device->max_workgroup_size_log2);
@@ -11179,7 +11187,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_ROPE:
     case GGML_OP_ROPE_BACK:
-        {
+        if (ctx->device->rope_row_loop) {
+            // One workgroup per (i1, i2, i3) row; the shader loops over rows past the grid limits.
+            elements = { std::min((uint32_t)ne01, ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+                         std::min((uint32_t)ne02, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                         std::min((uint32_t)ne03, ctx->device->properties.limits.maxComputeWorkGroupCount[2]) };
+        } else {
             uint32_t nrows = (uint32_t)ggml_nrows(src0);
             uint32_t z = 1;
             if (nrows > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
