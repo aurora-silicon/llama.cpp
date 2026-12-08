@@ -6514,6 +6514,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     if (ggml_vk_dmmv_prefers_large_wg(ctx->device)) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
+#if VK_HEADER_VERSION >= 287
+    // SmolLM3 Q4_K_M decode on Mesa uses smaller workgroups more efficiently on M1 Pro and M2 Max.
+    if (num_cols == 1 && (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q6_K) &&
+        ctx->device->driver_id == vk::DriverId::eMesaHoneykrisp && ctx->device->vendor_id == VK_VENDOR_ID_APPLE &&
+        (ctx->device->properties.deviceID == 0x6000 || ctx->device->properties.deviceID == 0x6021)) {
+        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    }
+#endif
 
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
