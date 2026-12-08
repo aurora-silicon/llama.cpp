@@ -12301,6 +12301,11 @@ struct test_generic_op : public test_case {
                 init_tensor_uniform(t);
             }
         }
+
+        // The comparison also checks the guard tensors for writes and non-finite values.
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
     }
 };
 
