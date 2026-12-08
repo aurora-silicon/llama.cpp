@@ -85,12 +85,17 @@ void rms_norm(uint num_iters) {
     // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            // The barrier only orders this row's shared-memory writes after the previous row's
+            // reads, so the workgroup's first row skips it.
+            const bool first_row = samp == gl_WorkGroupID.z && channel == gl_WorkGroupID.y;
 #if USE_SUBGROUP_ADD && !RMS_NORM_ROPE_FUSION
-            if (gl_NumSubgroups > 1) {
+            if (!first_row && gl_NumSubgroups > 1) {
                 barrier();
             }
 #else
-            barrier();
+            if (!first_row) {
+                barrier();
+            }
 #endif
 
             uint32_t a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
@@ -267,12 +272,15 @@ void rms_norm_vec4(uint num_iters_v4) {
 
     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            const bool first_row = samp == gl_WorkGroupID.z && channel == gl_WorkGroupID.y;
 #if USE_SUBGROUP_ADD
-            if (gl_NumSubgroups > 1) {
+            if (!first_row && gl_NumSubgroups > 1) {
                 barrier();
             }
 #else
-            barrier();
+            if (!first_row) {
+                barrier();
+            }
 #endif
             const uint32_t a_off = (samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset()) >> 2;
             const uint32_t b_off = (src1_idx(0, row, channel, samp) + get_boffset()) >> 2;

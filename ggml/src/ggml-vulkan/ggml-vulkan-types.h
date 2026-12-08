@@ -942,10 +942,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
-    // [src/dst 0=fp32,1=bf16][mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
+    // [src/dst 0=fp32,1=bf16][mul], block sizes picked by row length; entry 3 (1024) may be null
+    std::array<vk_pipeline, 4> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual/gate 0=fp32,1=bf16][post_op 0=add,1=add_mul,2=mul_silu_mul,3=mul_mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][4];
+    std::array<vk_pipeline, 4> pipeline_rms_norm_mul_add[2][2][4];
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_mul_partials_f32;
@@ -987,6 +987,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_soft_max_large2_f32, pipeline_soft_max_large2_f32_f16;
     vk_pipeline pipeline_soft_max_large3_f32, pipeline_soft_max_large3_f32_f16;
 
+    // ROPE pipelines take one workgroup per row from a 3D grid (rope_head.glsl ROPE_ROW_LOOP)
+    bool rope_row_loop;
     vk_pipeline pipeline_rope_norm_f32, pipeline_rope_norm_f16, pipeline_rope_norm_f32_f16;
     vk_pipeline pipeline_rope_neox_f32, pipeline_rope_neox_f16, pipeline_rope_neox_f32_f16;
     vk_pipeline pipeline_rope_multi_f32, pipeline_rope_multi_f16, pipeline_rope_multi_f32_f16;
