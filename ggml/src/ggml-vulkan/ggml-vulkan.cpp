@@ -2027,20 +2027,24 @@ static bool ggml_vk_fixed_simd32_uma(const vk_device &device) {
            device->subgroup_min_size == 32 && device->subgroup_max_size == 32;
 }
 
-static bool ggml_vk_m1pro_m2max_honeykrisp(const vk_device & device) {
-#if VK_HEADER_VERSION >= 287
-    return device->driver_id == vk::DriverId::eMesaHoneykrisp && device->vendor_id == VK_VENDOR_ID_APPLE &&
-           (device->properties.deviceID == 0x6000 || device->properties.deviceID == 0x6021);
-#else
-    (void) device;
-    return false;
-#endif
-}
-
 static bool ggml_vk_dmmv_prefers_large_wg(const vk_device &device) {
     return device->uma && device->subgroup_size_control &&
            device->subgroup_min_size == 32 && device->subgroup_max_size == 32 &&
            device->properties.limits.maxComputeSharedMemorySize <= 32768;
+}
+
+static bool ggml_vk_borealis_prefers_subgroup_dmmv(const vk_device & device) {
+#if VK_HEADER_VERSION >= 287
+    // Borealis reports eight descriptor sets for the classic uniform upload
+    // path and sixteen for the native path (hk_get_device_properties).
+    // Only override the large-workgroup heuristic on the classic path.
+    return ggml_vk_dmmv_prefers_large_wg(device) &&
+           device->driver_id == vk::DriverId::eMesaHoneykrisp && device->vendor_id == VK_VENDOR_ID_APPLE &&
+           device->properties.limits.maxBoundDescriptorSets == 8;
+#else
+    (void) device;
+    return false;
+#endif
 }
 
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -3455,7 +3459,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                               (use_subgroups16 && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
                                               SHADER_REDUCTION_MODE_SHMEM;
 
-        if (w == DMMV_WG_SIZE_LARGE && use_subgroups16 && ggml_vk_m1pro_m2max_honeykrisp(device)) {
+        if (w == DMMV_WG_SIZE_LARGE && use_subgroups16 && ggml_vk_borealis_prefers_subgroup_dmmv(device)) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q6_k_f32_long, "mul_mat_vec_q6_k_f32_long_f32",
                                     arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main",
                                     mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {2 * subgroup_size16, 2, 1},
@@ -6552,7 +6556,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
     if (num_cols == 1 && (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q6_K) &&
-        ggml_vk_m1pro_m2max_honeykrisp(ctx->device)) {
+        ggml_vk_borealis_prefers_subgroup_dmmv(ctx->device)) {
         dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         // Split long Q6_K reductions across two subgroups while keeping two output rows per workgroup.
         if (a_type == GGML_TYPE_Q6_K && b_type == GGML_TYPE_F32 && m >= 2048 && k >= 8192 && k > m &&
